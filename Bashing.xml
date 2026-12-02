@@ -97,46 +97,6 @@
 					</regexCodePropertyList>
 				</Trigger>
 				<Trigger isActive="yes" isFolder="no" isTempTrigger="no" isMultiline="no" isPerlSlashGOption="no" isColorizerTrigger="no" isFilterTrigger="no" isSoundTrigger="no" isColorTrigger="no" isColorTriggerFg="no" isColorTriggerBg="no">
-					<name>stunned</name>
-					<script>keneanung.bashing.pauseOnAffliction("stun")</script>
-					<triggerType>0</triggerType>
-					<conditonLineDelta>0</conditonLineDelta>
-					<mStayOpen>0</mStayOpen>
-					<mCommand></mCommand>
-					<packageName></packageName>
-					<mFgColor>#ff0000</mFgColor>
-					<mBgColor>#ffff00</mBgColor>
-					<mSoundFile></mSoundFile>
-					<colorTriggerFgColor>#000000</colorTriggerFgColor>
-					<colorTriggerBgColor>#000000</colorTriggerBgColor>
-					<regexCodeList>
-						<string>You are too stunned to be able to do anything.</string>
-					</regexCodeList>
-					<regexCodePropertyList>
-						<integer>3</integer>
-					</regexCodePropertyList>
-				</Trigger>
-				<Trigger isActive="yes" isFolder="no" isTempTrigger="no" isMultiline="no" isPerlSlashGOption="no" isColorizerTrigger="no" isFilterTrigger="no" isSoundTrigger="no" isColorTrigger="no" isColorTriggerFg="no" isColorTriggerBg="no">
-					<name>stun cured</name>
-					<script>keneanung.bashing.unpauseOnHealing("stun")</script>
-					<triggerType>0</triggerType>
-					<conditonLineDelta>0</conditonLineDelta>
-					<mStayOpen>0</mStayOpen>
-					<mCommand></mCommand>
-					<packageName></packageName>
-					<mFgColor>#ff0000</mFgColor>
-					<mBgColor>#ffff00</mBgColor>
-					<mSoundFile></mSoundFile>
-					<colorTriggerFgColor>#000000</colorTriggerFgColor>
-					<colorTriggerBgColor>#000000</colorTriggerBgColor>
-					<regexCodeList>
-						<string>You are no longer stunned.</string>
-					</regexCodeList>
-					<regexCodePropertyList>
-						<integer>3</integer>
-					</regexCodePropertyList>
-				</Trigger>
-				<Trigger isActive="yes" isFolder="no" isTempTrigger="no" isMultiline="no" isPerlSlashGOption="no" isColorizerTrigger="no" isFilterTrigger="no" isSoundTrigger="no" isColorTrigger="no" isColorTriggerFg="no" isColorTriggerBg="no">
 					<name>When Tracking IH</name>
 					<script></script>
 					<triggerType>0</triggerType>
@@ -296,6 +256,15 @@ end</script>
 					<command></command>
 					<packageName></packageName>
 					<regex>^kconfig bashing system(?: (\w+))?$</regex>
+				</Alias>
+				<Alias isActive="yes" isFolder="no">
+					<name>set attack strategy</name>
+					<script>local strategy = matches[2]
+if strategy == '' then strategy = nil end
+keneanung.bashing.setAttackStrat(strategy)</script>
+					<command></command>
+					<packageName></packageName>
+					<regex>^kconfig bashing attackstrat(?: (\w+))?$</regex>
 				</Alias>
 				<Alias isActive="yes" isFolder="no">
 					<name>set battlerage strategy</name>
@@ -496,6 +465,7 @@ use "flee &lt;direction&gt;" to set a new direction.
 							<string>gmcp.Char.Items.Add</string>
 							<string>gmcp.Char.Items.List</string>
 							<string>gmcp.Char.Items.Remove</string>
+							<string>gmcp.Char.Items.Update</string>
 						</eventHandlerList>
 					</Script>
 					<Script isActive="yes" isFolder="no">
@@ -531,6 +501,16 @@ use "flee &lt;direction&gt;" to set a new direction.
 						</eventHandlerList>
 					</Script>
 					<Script isActive="yes" isFolder="no">
+						<name>keneanung.bashing.ownAfflictionsCallback</name>
+						<packageName></packageName>
+						<script>--This registers our Char.Afflictions callback. Do not remove!</script>
+						<eventHandlerList>
+							<string>gmcp.Char.Afflictions.List</string>
+							<string>gmcp.Char.Afflictions.Add</string>
+							<string>gmcp.Char.Afflictions.Remove</string>
+						</eventHandlerList>
+					</Script>
+					<Script isActive="yes" isFolder="no">
 						<name>keneanung.bashing.save</name>
 						<packageName></packageName>
 						<script>--This registers our sysExitEvent callback. Do not remove!</script>
@@ -546,19 +526,6 @@ use "flee &lt;direction&gt;" to set a new direction.
 							<string>sysDataSendRequest</string>
 						</eventHandlerList>
 					</Script>
-					<Script isActive="yes" isFolder="no">
-						<name>keneanung.bashing.afflictionCallback</name>
-						<packageName></packageName>
-						<script>-------------------------------------------------
---         Put your Lua functions here.        --
---                                             --
--- Note that you can also use external Scripts --
--------------------------------------------------
-</script>
-						<eventHandlerList>
-							<string>gmcp.Char.Afflictions</string>
-						</eventHandlerList>
-					</Script>
 				</ScriptGroup>
 			</ScriptGroup>
 		</ScriptGroup>
@@ -569,14 +536,14 @@ use "flee &lt;direction&gt;" to set a new direction.
 			<packageName></packageName>
 			<script></script>
 			<command></command>
-			<keyCode>-1</keyCode>
+			<keyCode>33554431</keyCode>
 			<keyModifier>0</keyModifier>
 			<KeyGroup isActive="yes" isFolder="yes">
 				<name>bashing</name>
 				<packageName></packageName>
 				<script></script>
 				<command></command>
-				<keyCode>-1</keyCode>
+				<keyCode>33554431</keyCode>
 				<keyModifier>0</keyModifier>
 				<Key isActive="yes" isFolder="no">
 					<name>Start the killing spree</name>

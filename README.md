@@ -71,6 +71,8 @@ The system supports the setting of custom attack command. To do so, use the alia
 `kconfig bashing attackcommand <your command>`. You can use the slash (`/`) to separate multiple commands that should be used
 at once. For example 2 handed knights might want to use `kconfig bashing attackcommand battlefury focus speed/kill`.
 
+For dynamic attack selection, see [Attack strategies](#attack-strategies).
+
 Shield handling
 ---------------
 
@@ -153,7 +155,7 @@ about those.
 
 The basher allows for denizen affliction tracking through the functions 
 `keneanung.bashing.addDenizenAffliction(id, affName, raiseEvent)` and
-`keneanung.bashing.removeDenizenAffliction(id, addName, raiseEvent)`. Those
+`keneanung.bashing.removeDenizenAffliction(id, affName, raiseEvent)`. Those
 functions echo the affliction to the user and associate the affliction with the
 target. That way you can access the current affliction state of your target with
 `keneanung.bashing.targetList[keneanung.bashing.attacking].affs`, of a general
@@ -336,6 +338,94 @@ Some further hints:
 - If your queueing is neither of those two possibilities, think about a way you can register attacks. If you have a way, you
    can check the WunderSys implementation for things needed to flee.
 
+### Attack strategies
+
+Use `kconfig bashing attackstrat` to list registered strategies and
+`kconfig bashing attackstrat <name>` to select one for your current class. The Lua equivalent is
+`keneanung.bashing.setAttackStrat(name)`. The built-in `command` strategy uses the configured
+`attackcommand` and `razecommand`. The built-in `none` strategy declines attacks where the strategy is consulted.
+Automatic shield breaking and battlerage have their own settings.
+
+#### Registering a strategy
+
+Register a function in `keneanung.bashing.attacksystem` from a Lua file configured to load with Bashing
+or from a handler for `keneanung.bashing.loaded`. Use a name that the config alias accepts, such as
+`cautious` or `my_strategy`. Select it after registration.
+
+```lua
+local b = keneanung.bashing
+
+b.attacksystem.cautious = function(commandName, target)
+  if not target then return false end
+
+  if commandName == "attackcommand" and b.hasOwnAffliction("paralysis") then
+    return false
+  end
+
+  return b.attacksystem.command(commandName, target)
+end
+```
+
+The callback receives `"attackcommand"` or `"razecommand"` and the selected target object. Return a
+fully formatted command string, using `target.id` wherever the command needs an explicit target ID.
+Use `b.attacksystem.command(commandName, target)` to fall back to the configured direct command,
+including its `&tar` substitution. Return `false` or `nil` to decline the action.
+
+A strategy can keep its own state in Lua locals or tables. It can update that state in the
+callback or in its own Mudlet triggers and event handlers. Bashing can ask for a new command
+several times before an attack runs. Update state that depends on a command running or succeeding
+from an observation of that action.
+
+#### When Bashing asks for a new command
+
+With an active target, Bashing calls the selected custom strategy again for `attackcommand` when
+it refreshes the damage alias. It does this after selecting a target, changing the target's shield
+state, adding or removing a tracked affliction on that target, or updating your own affliction set
+from GMCP. Bashing applies the state change before calling the strategy. Each call returns the
+command to put in the alias, so a pending server-queued attack can use the updated command.
+Clearing the target puts both aliases into their idle state.
+
+If a trigger or event handler updates state that your plugin tracks itself, call
+`b.refreshAttackAliases()` after the update to ask Bashing to recompute the alias immediately.
+For an attack that Bashing sends directly, it calls the strategy when choosing the command to send.
+
+#### Direct commands and server aliases
+
+- When Bashing resolves a command directly, it can ask the strategy for either attack type. A declined
+  action sends no command.
+- Stock server queueing (`kconfig bashing system none`) stores the aliases `keneanungki` and
+  `keneanungra`. Bashing can replace their bodies while they are pending. Custom strategies resolve
+  the damage alias and may return slash-separated commands. A declined damage command installs
+  the idle alias in place of the previous attack. The shield-breaker alias always uses the configured
+  `razecommand`.
+- Custom queue adapters that use these same aliases get the same resolution. They can check
+  `b.supportsDynamicAliases` for this capability. See [Support for other systems](#support-for-other-systems)
+  for writing an adapter.
+
+#### State and helpers
+
+In the table below, `b` is `keneanung.bashing`.
+
+| Need | API or state |
+| --- | --- |
+| Identify the target | Use the callback's `target.id` and `target.name`. Outside the callback, use `b.targetList[b.attacking]`, which can be `nil` when idle. `b.getTargetObject(id)` gets or creates a tracking record for an ID, and `b.getDenizenName(id)` looks up its cached name. |
+| Read target afflictions | Use `b.hasAffliction(tostring(target.id), name)` or `b.getAfflictions(tostring(target.id))`. The target object also exposes `target.affs`, a map from affliction names to timer IDs. |
+| Read your own afflictions | `b.hasOwnAffliction(name)` returns a boolean and matches names case-insensitively. `b.getOwnAfflictions()` returns an unordered list of lowercase names. Bashing maintains this state from GMCP. |
+| Report a denizen affliction | Call `b.addDenizenAffliction(id, name, own)` or `b.removeDenizenAffliction(id, name, own)` from a trigger. Use a string ID and a tracked affliction name. Pass `true` for `own` when you applied it to emit the corresponding denizen affliction event. |
+| Read or report a shield | Read `b.shield` for the selected target. Call `b.shielded(nameOrId)` for a shield gain that should invoke the queue system's shield handling, or `b.unshielded(nameOrId)` for a loss. Use `b.setShield(present, nameOrId)` for state-only updates. It returns `changed, relevant` and accepts an optional target name or ID to reject unrelated observations. |
+| Refresh an attack after custom state changes | Call `b.refreshAttackAliases()` after updating your state. Queue integrations can also refresh one alias with `b.setAlias("attackcommand")` or `b.setAlias("razecommand")`. |
+
+The tracked denizen affliction names are `weakness`, `sensitivity`, `recklessness`, `aeon`, `fear`,
+`clumsiness`, `inhibit`, `charm`, `stun`, and `amnesia`. Your own affliction list comes from GMCP
+and can include other names.
+
+An integration can listen for `keneanung.bashing.target.changed`
+with the selected list index (`0` when cleared), `keneanung.bashing.shield.changed` with the target ID
+(or an empty string) and the new shield boolean, and the denizen affliction events described in
+[Events](#events).
+
+Run `lua5.1 tests/shield_tracking.lua` to exercise strategy and alias behavior with game sends stubbed.
+
 ### Custom battlerage strategies ###
 
 To use a custom battlerage strategy, you can add a function to the `keneanung.bashing.battlerage` table under any name you
@@ -445,3 +535,23 @@ Tool creators
 - Webtoolkit for their [Base64 Javascript implementation](http://www.webtoolkit.info/javascript-base64.html) (used in
   GithubDocSync)
 - Github user @chjj for the [marked Project](https://github.com/chjj/marked) (used in GithubDocSync)
+
+
+# Room content ordering
+
+Confirmed room contents are indexed by normalized item ID in `roomById`; the
+existing `room` array remains available to callers. Add upserts complete records,
+Remove is idempotent, and Update merges changed fields and immediately reevaluates
+target eligibility. An omitted `attrib` in an Update clears previous flags, as
+IRE uses omission for flag-less items. Renames update target priority without
+losing the selected target's ID. Manual mode removes invalid targets but does
+not automatically add new ones. Pending snapshots receive the same deltas.
+Regression: `lua5.1 tests/room_deltas.lua`.
+
+Full `Char.Items.List` room snapshots are deferred until `Room.Info`, restoring
+the original contents-before-location behavior. Room snapshots are copied
+separately from inventory packets. Add/Remove updates remain immediate and are
+also accumulated in a pending snapshot. A changed location without fresh room
+contents clears the room targets instead of replaying an older list. Standalone
+room refresh lists remain pending until the next location update; no timer is
+used to guess their room. Regression: `lua5.1 tests/room_sync.lua`.

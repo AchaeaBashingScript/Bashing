@@ -1,6 +1,7 @@
 local debugEnabled = false
 local send = send
 local directTargetAccess = {}
+local ownAfflictions = {}
 local afflictions = {
   weakness = {
     colour = "pale_green",
@@ -80,17 +81,22 @@ local denizenCache = {}
 local waitingForManualTargetTimer
 local waitingForManualTarget = false
 local EXPECTED_BATTLERAGE_COUNT = 7
+local BALANCE_ATTACK_RESET_DELAYS = { 0, 0.1, 0.2, 0.5 }
 
+---@diagnostic disable-next-line: lowercase-global
 keneanung = keneanung or {}
+if keneanung.bashing and keneanung.bashing.shieldFadeTrigger then
+  killTrigger(keneanung.bashing.shieldFadeTrigger)
+end
 keneanung.bashing = {}
 keneanung.bashing.availableTargets = {}
 keneanung.bashing.configuration = {}
 keneanung.bashing.configuration.priorities = {}
 keneanung.bashing.targetList = {}
 keneanung.bashing.systems = {}
+keneanung.bashing.attacksystem = {}
 keneanung.bashing.battlerage = {}
 keneanung.bashing.room = {}
-keneanung.bashing.pausingAfflictions = {}
 keneanung.bashing.trackih = false
 
 keneanung.bashing.attacking = 0
@@ -100,6 +106,10 @@ keneanung.bashing.healing = 0
 keneanung.bashing.lastHealth = 0
 keneanung.bashing.usedRageAttack = false
 keneanung.bashing.usedBalanceAttack = false
+keneanung.bashing.balanceAttackRetryAttempt = 0
+keneanung.bashing.balanceAttackResetTimer = nil
+keneanung.bashing.balanceAttackRetryTimer = nil
+keneanung.bashing.attackCommandTimes = {}
 
 keneanung.bashing.configuration.enabled = false
 keneanung.bashing.configuration.warning = 500
@@ -120,8 +130,125 @@ local debugMessage = function(message, content)
   end
 end
 
+local normalizeAreaName = function(area)
+  if area == "" then
+    return "Mnemosyne"
+  end
+
+  return area
+end
+
+local cancelBalanceAttackReset
+local cancelBalanceAttackRetry
+local markBalanceAttackUsed
+local noteBalanceAttackRetry
+local getAttackCommand
+local recordAttackCommand
+local isAttackableRoomItem
+
+cancelBalanceAttackRetry = function()
+  if keneanung.bashing.balanceAttackRetryTimer then
+    killTimer(keneanung.bashing.balanceAttackRetryTimer)
+    keneanung.bashing.balanceAttackRetryTimer = nil
+  end
+end
+
+cancelBalanceAttackReset = function()
+  if keneanung.bashing.balanceAttackResetTimer then
+    killTimer(keneanung.bashing.balanceAttackResetTimer)
+    keneanung.bashing.balanceAttackResetTimer = nil
+  end
+  cancelBalanceAttackRetry()
+  keneanung.bashing.usedBalanceAttack = false
+  keneanung.bashing.balanceAttackRetryAttempt = 0
+end
+
+markBalanceAttackUsed = function()
+  local delayIndex = math.min(keneanung.bashing.balanceAttackRetryAttempt + 1, #BALANCE_ATTACK_RESET_DELAYS)
+  local delay = BALANCE_ATTACK_RESET_DELAYS[delayIndex]
+
+  if keneanung.bashing.balanceAttackResetTimer then
+    killTimer(keneanung.bashing.balanceAttackResetTimer)
+  end
+
+  keneanung.bashing.usedBalanceAttack = true
+  keneanung.bashing.balanceAttackResetTimer = tempTimer(delay, function()
+    keneanung.bashing.balanceAttackResetTimer = nil
+    keneanung.bashing.usedBalanceAttack = false
+    keneanung.bashing.balanceAttackRetryAttempt = 0
+  end)
+end
+
+noteBalanceAttackRetry = function()
+  if not keneanung.bashing.usedBalanceAttack then
+    return false
+  end
+
+  keneanung.bashing.balanceAttackRetryAttempt = math.min(
+    keneanung.bashing.balanceAttackRetryAttempt + 1,
+    #BALANCE_ATTACK_RESET_DELAYS - 1
+  )
+  markBalanceAttackUsed()
+  return true
+end
+
+local scheduleBalanceAttackRetry = function(callback)
+  if not callback then
+    return false
+  end
+
+  local delayIndex = math.min(keneanung.bashing.balanceAttackRetryAttempt + 1, #BALANCE_ATTACK_RESET_DELAYS)
+  local delay = BALANCE_ATTACK_RESET_DELAYS[delayIndex]
+
+  cancelBalanceAttackRetry()
+  keneanung.bashing.balanceAttackRetryTimer = tempTimer(delay, function()
+    keneanung.bashing.balanceAttackRetryTimer = nil
+
+    if keneanung.bashing.attacking == 0 or not keneanung.bashing.configuration.enabled then
+      return
+    end
+
+    callback()
+  end)
+
+  return true
+end
+
+local function nowSeconds()
+  if getEpoch then
+    return getEpoch()
+  end
+
+  return os.clock()
+end
+
+recordAttackCommand = function()
+  local now = nowSeconds()
+  local recentAttacks = {}
+
+  for _, attackTime in ipairs(keneanung.bashing.attackCommandTimes or {}) do
+    if now - attackTime < 1 then
+      recentAttacks[#recentAttacks + 1] = attackTime
+    end
+  end
+
+  recentAttacks[#recentAttacks + 1] = now
+  keneanung.bashing.attackCommandTimes = recentAttacks
+
+  if #recentAttacks >= 3 then
+    debugMessage("attack runaway detected", recentAttacks)
+    keneanung.bashing.attackCommandTimes = {}
+    sendGMCP("Char.Items.Room")
+    return true
+  end
+
+  return false
+end
+keneanung.bashing.recordAttackCommand = recordAttackCommand
+
 local getTargetPrio = function(name)
-  local prios = keneanung.bashing.configuration.priorities[gmcp.Room.Info.area]
+  local area = normalizeAreaName(gmcp.Room.Info.area)
+  local prios = keneanung.bashing.configuration.priorities[area]
 
         debugMessage("prios for this area", prios)
 
@@ -134,6 +261,26 @@ local getTargetPrio = function(name)
   local prio = table.index_of(prios, name)
         debugMessage("prio", prio)
         return prio
+end
+
+isAttackableRoomItem = function(item, targetName)
+  if not item or not item.id or not item.name then
+    return false
+  end
+
+  if targetName and item.name ~= targetName then
+    return false
+  end
+
+  if not getTargetPrio(item.name) then
+    return false
+  end
+
+  if item.attrib ~= nil and (not item.attrib:find("m") or item.attrib:find("d")) then
+    return false
+  end
+
+  return true
 end
 
 local kecho = function(what, command, popup)
@@ -243,6 +390,217 @@ local sortProvokeBattlerage = function()
   end
 end
 
+local function normalizeAttackCommand(command)
+  if not command or command == "" or command == "none" then return false end
+  -- Achaea uses the server target when omitted. Preserve explicit placeholders
+  -- for commands which require the target between other arguments.
+  return command
+end
+
+local function getConfiguredAttackCommand(commandName)
+  return normalizeAttackCommand(keneanung.bashing.configuration[class][commandName])
+end
+
+local function formatAttackCommand(command)
+  if not command then return false end
+  if keneanung.bashing.attacking > 0 then
+    return command:gsub("&tar", keneanung.bashing.targetList[keneanung.bashing.attacking].id)
+  end
+
+  return command
+end
+
+local function getAttackStrategyName()
+  return keneanung.bashing.configuration[class].attackStrat or "command"
+end
+
+local function normalizeOwnAffliction(affliction)
+  if type(affliction) == "table" then
+    affliction = affliction.name
+  end
+
+  if not affliction then
+    return nil
+  end
+
+  return tostring(affliction):lower()
+end
+
+local function getOwnAfflictionFromPayload(payload)
+  if type(payload) ~= "table" then
+    return normalizeOwnAffliction(payload)
+  end
+
+  return normalizeOwnAffliction(payload.affliction or payload.name or payload.id or payload[1])
+end
+
+local function setOwnAffliction(affliction, active)
+  affliction = normalizeOwnAffliction(affliction)
+  if not affliction or affliction == "" then
+    return false
+  end
+
+  local changed = active and not ownAfflictions[affliction] or not active and ownAfflictions[affliction] ~= nil
+  if not changed then
+    return false
+  end
+
+  ownAfflictions[affliction] = active and true or nil
+  return true
+end
+
+local function updateOwnAfflictionsFromPayload(payload, active)
+  if type(payload) ~= "table" or payload.name then
+    return setOwnAffliction(getOwnAfflictionFromPayload(payload), active)
+  end
+
+  local changed = false
+  for _, affliction in pairs(payload) do
+    changed = setOwnAffliction(affliction, active) or changed
+  end
+
+  return changed
+end
+
+local function replaceOwnAfflictions(afflictionList)
+  local previousAfflictions = ownAfflictions
+  local nextAfflictions = {}
+
+  for key, affliction in pairs(afflictionList or {}) do
+
+    affliction = normalizeOwnAffliction(affliction)
+    if affliction and affliction ~= "" then
+      nextAfflictions[affliction] = true
+    end
+  end
+
+  ownAfflictions = nextAfflictions
+  for affliction, _ in pairs(previousAfflictions) do
+    if not nextAfflictions[affliction] then
+      return true
+    end
+  end
+  for affliction, _ in pairs(nextAfflictions) do
+    if not previousAfflictions[affliction] then
+      return true
+    end
+  end
+
+  return false
+end
+
+local function getAliasCommand(commandName)
+  if not keneanung.bashing.targetList[keneanung.bashing.attacking] then
+    return "echo Bashing idle"
+  end
+  if
+    commandName == "attackcommand" and
+    getAttackStrategyName() ~= "command" and
+    keneanung.bashing.attacking > 0 and
+    keneanung.bashing.targetList[keneanung.bashing.attacking]
+  then
+    return getAttackCommand(commandName) or "echo Bashing idle"
+  end
+
+  return getConfiguredAttackCommand(commandName) or "echo Bashing shield breaker disabled"
+end
+
+local function refreshAttackAliases()
+  keneanung.bashing.setAlias("attackcommand")
+  keneanung.bashing.setAlias("razecommand")
+end
+
+-- Queue adapters may use the same server aliases; strategy resolution is not
+-- restricted to the built-in none queue.
+keneanung.bashing.refreshAttackAliases = function()
+  refreshAttackAliases()
+  return true
+end
+keneanung.bashing.supportsDynamicAliases = true
+
+-- One shield-state transition path for text triggers, adapters and target changes.
+-- The second return value indicates whether the observation belongs to our target.
+keneanung.bashing.setShield = function(present, denizen)
+  local bashing = keneanung.bashing
+  local target = bashing.targetList[bashing.attacking]
+  if denizen ~= nil then
+    local name = tostring(denizen):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if not target or (name ~= tostring(target.id):lower() and name ~= tostring(target.name):lower()) then
+      return false, false
+    end
+  end
+  present = not not present
+  local changed = (not not bashing.shield) ~= present
+  bashing.shield = present
+  if target then target.shield = present end
+  if changed then
+    -- Refresh synchronously: do not wait for a later vitals packet or timer.
+    bashing.refreshAttackAliases()
+    raiseEvent("keneanung.bashing.shield.changed", target and target.id or "", present)
+  end
+  return changed, true
+end
+
+local function migrateAttackStrategyConfig(classConfig)
+  if not classConfig then
+    return
+  end
+
+  if classConfig.attackStrat == nil then
+    classConfig.attackStrat = "command"
+  end
+
+  classConfig.attackStrategies = classConfig.attackStrategies or {}
+
+  if classConfig.attackcommand and classConfig.attackcommand ~= "" then
+    classConfig.attackStrategies.command = classConfig.attackcommand
+  elseif classConfig.attackStrategies.command then
+    classConfig.attackcommand = classConfig.attackStrategies.command
+  end
+end
+
+local function isClassConfiguration(configName, config)
+  if type(config) ~= "table" then
+    return false
+  end
+
+  local nonClassConfig = {
+    attackStrategies = true,
+    filesToLoad = true,
+    lifetimeGains = true,
+    priorities = true,
+  }
+
+  return not nonClassConfig[configName]
+end
+
+local function migrateMisplacedAttackStrategyConfig(classConfig)
+  local priorities = keneanung.bashing.configuration.priorities
+  if type(priorities) ~= "table" then
+    return
+  end
+
+  if priorities.attackStrat == nil and priorities.attackStrategies == nil then
+    return
+  end
+
+  if type(classConfig) ~= "table" then
+    return
+  end
+
+  if priorities.attackStrat ~= nil and classConfig.attackStrat == nil then
+    classConfig.attackStrat = priorities.attackStrat
+  end
+
+  if priorities.attackStrategies ~= nil and classConfig.attackStrategies == nil then
+    classConfig.attackStrategies = priorities.attackStrategies
+  end
+
+  priorities.attackStrat = nil
+  priorities.attackStrategies = nil
+  raiseEvent("keneanung.bashing.settings.changed")
+end
+
 local requestAllSkillDetails = function()
   while #requestSkillDetails > 0 do
     sendGMCP(string.format([[Char.Skills.Get {"group": "attainment", "name": "%s"}]], requestSkillDetails[1]))
@@ -252,20 +610,13 @@ local requestAllSkillDetails = function()
 end
 
 local migrateTo1Point8 = function()
-  if keneanung.bashing.configuration.attackcommand then
-    local migratedConfig = {}
-    migratedConfig.attackcommand = keneanung.bashing.configuration.attackcommand
-    keneanung.bashing.configuration.attackcommand = nil
-    migratedConfig.autoraze = keneanung.bashing.configuration.autoraze
-    keneanung.bashing.configuration.autoraze = nil
-    migratedConfig.razecommand = keneanung.bashing.configuration.razecommand
-    keneanung.bashing.configuration.razecommand = nil
-    migratedConfig.rageStrat = keneanung.bashing.configuration.rageStrat
-    keneanung.bashing.configuration.rageStrat = nil
-    migratedConfig.autorageraze = keneanung.bashing.configuration.autorageraze
-    keneanung.bashing.configuration.autorageraze = nil
 
-    raiseEvent("keneanung.bashing.settings.changed")
+  migrateMisplacedAttackStrategyConfig(keneanung.bashing.configuration[class])
+
+  for configName, classConfig in pairs(keneanung.bashing.configuration) do
+    if isClassConfiguration(configName, classConfig) then
+      migrateAttackStrategyConfig(classConfig)
+    end
   end
 end
 
@@ -277,6 +628,7 @@ local startAttack = function()
 end
 
 local stopAttack = function()
+  cancelBalanceAttackReset()
   local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
         system.stopAttack()
   gmod.disableModule("keneanung.bashing", "IRE.Display")
@@ -309,7 +661,7 @@ keneanung.bashing.systems.svo = {
   end,
 
   handleShield = function()
-    keneanung.bashing.shield = true
+    keneanung.bashing.setShield(true)
   end,
 
   setup = function()
@@ -349,11 +701,9 @@ keneanung.bashing.systems.wundersys = {
   startAttack = function()
     if keneanung.bashing.attacking > 0 then
       enableTrigger(keneanung.bashing.systems.wundersys.queueTrigger)
-      local command
-      if keneanung.bashing.configuration[class].attackcommand:find("&tar") then
-        command = keneanung.bashing.configuration[class].attackcommand
-      else
-        command = keneanung.bashing.configuration[class].attackcommand .. " &tar"
+      local command = getAttackCommand("attackcommand")
+      if not command then
+        return false
       end
       wsys.doradd(command)
     end
@@ -380,15 +730,12 @@ keneanung.bashing.systems.wundersys = {
 
   handleShield = function()
     if keneanung.bashing.configuration[class].autoraze then
-      local command
-      if keneanung.bashing.configuration[class].razecommand:find("&tar") then
-        command = keneanung.bashing.configuration[class].razecommand
-      else
-        command = keneanung.bashing.configuration[class].razecommand .. " &tar"
+      local command = getAttackCommand("razecommand")
+      if command then
+        wsys.dofirst(command, 1)
       end
-      wsys.dofirst(command, 1)
     end
-    keneanung.bashing.shield = true
+    keneanung.bashing.setShield(true)
   end,
 
   brokeShield = function()
@@ -399,7 +746,17 @@ keneanung.bashing.systems.wundersys = {
     keneanung.bashing.systems.wundersys.queueTrigger = tempTrigger("[System]: Running queued eb command: DOR",
       [[
       local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
+      keneanung.bashing.recordAttackCommand()
       keneanung.bashing.attacks = keneanung.bashing.attacks + 1
+      -- If GMCP HP is missing (e.g. blackout), add a "neutral" damage
+      -- equal to the previous average so the average remains stable.
+      if not (gmcp and gmcp.Char and gmcp.Char.Vitals and gmcp.Char.Vitals.hp) then
+        local prevAttacks = math.max(keneanung.bashing.attacks - 1, 0)
+        if prevAttacks > 0 then
+          local prevAvg = keneanung.bashing.damage / prevAttacks
+          keneanung.bashing.damage = keneanung.bashing.damage + prevAvg
+        end
+      end
       local avgDmg = keneanung.bashing.damage / keneanung.bashing.attacks
       local avgHeal = keneanung.bashing.healing / keneanung.bashing.attacks
 
@@ -409,19 +766,7 @@ keneanung.bashing.systems.wundersys = {
 
       local warnat = keneanung.bashing.calcFleeValue(keneanung.bashing.configuration.warning)
 
-      if estimatedDmg > gmcp.Char.Vitals.hp - fleeat and keneanung.bashing.configuration.autoflee then
-
-        system.notifyFlee(estimatedDmg)
-
-        system.flee()
-
-      else
-        if estimatedDmg > gmcp.Char.Vitals.hp - warnat then
-
-          system.warnFlee(estimatedDmg)
-
-        end
-      end
+      local fled = keneanung.bashing.evaluateFlee(estimatedDmg, system)
       ]])
     disableTrigger(keneanung.bashing.systems.wundersys.queueTrigger)
     registerAnonymousEventHandler("do action run", "keneanung.bashing.systems.wundersys.doActionRun")
@@ -434,14 +779,9 @@ keneanung.bashing.systems.wundersys = {
   end,
 
   doActionRun = function(_, command)
-    local razecommand
-    if keneanung.bashing.configuration[class].razecommand:find("&tar") then
-      razecommand = keneanung.bashing.configuration[class].razecommand
-    else
-      razecommand = keneanung.bashing.configuration[class].razecommand .. " &tar"
-    end
+    local razecommand = getAttackCommand("razecommand")
     if command == razecommand then
-      keneanung.bashing.shield = false
+      keneanung.bashing.setShield(false)
     end
   end,
 
@@ -467,13 +807,19 @@ keneanung.bashing.systems.none = {
     if keneanung.bashing.attacking > 0 then
 
       if keneanung.bashing.usedBalanceAttack and not keneanung.bashing.systems.none.firstAttack then
+        recordAttackCommand()
+        noteBalanceAttackRetry()
+        scheduleBalanceAttackRetry(keneanung.bashing.systems.none.doAttack)
         return true
       end
 
+      cancelBalanceAttackRetry()
       enableTrigger(keneanung.bashing.systems.none.queueTrigger)
-      send("queue add eqbal keneanungki", false)
+      refreshAttackAliases()
+      send("queue add freestand keneanungki", false)
 
-      timeframe("keneanung.bashing.usedBalanceAttack", {0, true}, {0.5, false})
+      keneanung.bashing.balanceAttackRetryAttempt = 0
+      markBalanceAttackUsed()
     end
   end,
 
@@ -485,7 +831,7 @@ keneanung.bashing.systems.none = {
   flee = function()
     raiseEvent("keneanung.bashing.fleeing")
     keneanung.bashing.systems.none.stopAttack()
-    send("queue prepend eqbal " .. keneanung.bashing.fleeDirection)
+    send("queue prepend freestand " .. keneanung.bashing.fleeDirection)
   end,
 
   warnFlee = function(avg)
@@ -497,23 +843,35 @@ keneanung.bashing.systems.none = {
   end,
 
   handleShield = function()
-    keneanung.bashing.shield = true
+    keneanung.bashing.setShield(true)
     if keneanung.bashing.configuration[class].autoraze then
-      local command
-      send("queue prepend eqbal keneanungra", false)
+      refreshAttackAliases()
+      send("queue prepend freestand keneanungra", false)
     end
   end,
 
   brokeShield = function()
     send("cq all")
-    send("queue add eqbal keneanungki", false)
+    refreshAttackAliases()
+    send("queue add freestand keneanungki", false)
   end,
 
   setup = function()
-    keneanung.bashing.systems.none.queueTrigger = tempRegexTrigger("^\\[System\\]: Running queued eb command: (KENEANUNGKI|KENEANUNGRA)$",
+    keneanung.bashing.systems.none.queueTrigger = tempRegexTrigger("^\\[System\\]: Running queued freestand command: (KENEANUNGKI|KENEANUNGRA)$",
       [[
       local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
+      if matches[2] == "KENEANUNGKI" then
+        keneanung.bashing.recordAttackCommand()
+      end
       keneanung.bashing.attacks = keneanung.bashing.attacks + 1
+      -- Neutralize attack when HP is unavailable to avoid lowering the average
+      if not (gmcp and gmcp.Char and gmcp.Char.Vitals and gmcp.Char.Vitals.hp) then
+        local prevAttacks = math.max(keneanung.bashing.attacks - 1, 0)
+        if prevAttacks > 0 then
+          local prevAvg = keneanung.bashing.damage / prevAttacks
+          keneanung.bashing.damage = keneanung.bashing.damage + prevAvg
+        end
+      end
       local avgDmg = keneanung.bashing.damage / keneanung.bashing.attacks
       local avgHeal = keneanung.bashing.healing / keneanung.bashing.attacks
 
@@ -522,23 +880,12 @@ keneanung.bashing.systems.none = {
       local fleeat = keneanung.bashing.calcFleeValue(keneanung.bashing.configuration.fleeing)
 
       local warnat = keneanung.bashing.calcFleeValue(keneanung.bashing.configuration.warning)
-
-      if estimatedDmg > gmcp.Char.Vitals.hp - fleeat and keneanung.bashing.configuration.autoflee then
-
-        system.notifyFlee(estimatedDmg)
-
-        system.flee()
-
-      else
-        if estimatedDmg > gmcp.Char.Vitals.hp - warnat then
-
-          system.warnFlee(estimatedDmg)
-
-        end
+      local fled = keneanung.bashing.evaluateFlee(estimatedDmg, system)
+      if not fled then
         if matches[2] == "KENEANUNGKI" then
           keneanung.bashing.systems.none.doAttack()
         else
-          keneanung.bashing.shield = false
+          keneanung.bashing.setShield(false)
         end
       end
       ]])
@@ -573,7 +920,7 @@ local function rageRazeFunction()
   if keneanung.bashing.shield then
     if keneanung.bashing.configuration[class].autorageraze and keneanung.bashing.rageAvailable(3) then
       send(battlerageSkills[3].command:format(keneanung.bashing.targetList[keneanung.bashing.attacking].id), false)
-      keneanung.bashing.shield = false
+      keneanung.bashing.setShield(false)
       local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
       if system.brokeShield then
         system.brokeShield()
@@ -634,10 +981,48 @@ keneanung.bashing.battlerage.simplereverse = function(rage)
   end
 end
 
+keneanung.bashing.attacksystem.none = function(commandName, target)
+  return false
+end
+
+keneanung.bashing.attacksystem.command = function(commandName, target)
+  return formatAttackCommand(getConfiguredAttackCommand(commandName))
+end
+
+getAttackCommand = function(commandName)
+  local classConfig = keneanung.bashing.configuration[class]
+  local strategyName = classConfig.attackStrat or "command"
+  local strategy = keneanung.bashing.attacksystem[strategyName]
+
+  if not strategy then
+    kecho("<orange>Unknown attack strategy '" .. strategyName .. "'. Falling back to command.")
+    classConfig.attackStrat = "command"
+    keneanung.bashing.save()
+    raiseEvent("keneanung.bashing.settings.changed")
+    strategy = keneanung.bashing.attacksystem.command
+  end
+
+  return strategy(commandName, keneanung.bashing.targetList[keneanung.bashing.attacking])
+end
+
+local function performAttack(commandName)
+  local command = getAttackCommand(commandName)
+  if not command then
+    return false
+  end
+
+  if commandName == "attackcommand" then
+    recordAttackCommand()
+  end
+  send(command, false)
+  return true
+end
+
 local aliases = {
   ["razecommand"]   = "keneanungra",
   ["attackcommand"] = "keneanungki",
 }
+local currentAliasCommands = {}
 
 local getSystem = function(tbl, index)
   local systemName
@@ -660,6 +1045,7 @@ keneanung.bashing.isPossibleTarget = function(targetName, area)
   if not area then
     area = gmcp.Room.Info.area
   end
+  area = normalizeAreaName(area)
 
   local prios = keneanung.bashing.configuration.priorities[area] or {}
 
@@ -669,7 +1055,7 @@ end
 keneanung.bashing.addPossibleTarget = function(targetName)
 
   local prios = keneanung.bashing.configuration.priorities
-  local area = gmcp.Room.Info.area
+  local area = normalizeAreaName(gmcp.Room.Info.area)
 
   if prios[area] == nil then
     prios[area] = {}
@@ -709,15 +1095,24 @@ keneanung.bashing.showAreasFiltered = function(filtered)
 end
 
 keneanung.bashing.managePrios = function(area)
+  area = normalizeAreaName(area)
 
   local possibleMatches = {}
+  local exactMatch
   for areaName, _ in pairs(keneanung.bashing.configuration.priorities) do
     if areaName:lower() == area:lower() then
-      possibleMatches[areaName] = true
+      exactMatch = areaName
       break
     end
-    if areaName:lower():find(area:lower()) then
-      possibleMatches[areaName] = true
+  end
+
+  if exactMatch then
+    possibleMatches[exactMatch] = true
+  else
+    for areaName, _ in pairs(keneanung.bashing.configuration.priorities) do
+      if areaName:lower():find(area:lower(), 1, true) then
+        possibleMatches[areaName] = true
+      end
     end
   end
 
@@ -749,6 +1144,7 @@ keneanung.bashing.managePrios = function(area)
 end
 
 keneanung.bashing.shuffleDown = function(area, num)
+  area = normalizeAreaName(area)
 
   local prios = keneanung.bashing.configuration.priorities[area]
 
@@ -763,6 +1159,7 @@ keneanung.bashing.shuffleDown = function(area, num)
 end
 
 keneanung.bashing.shuffleUp = function(area, num)
+  area = normalizeAreaName(area)
 
   local prios = keneanung.bashing.configuration.priorities[area]
 
@@ -777,6 +1174,7 @@ keneanung.bashing.shuffleUp = function(area, num)
 end
 
 keneanung.bashing.delete = function(area, num)
+  area = normalizeAreaName(area)
 
   local prios = keneanung.bashing.configuration.priorities[area]
 
@@ -790,6 +1188,7 @@ keneanung.bashing.delete = function(area, num)
 end
 
 keneanung.bashing.deleteByName = function(area, name)
+  area = normalizeAreaName(area)
 
   local prios = keneanung.bashing.configuration.priorities[area]
 
@@ -802,27 +1201,57 @@ keneanung.bashing.deleteByName = function(area, name)
 end
 
 keneanung.bashing.save = function()
-  if string.char(getMudletHomeDir():byte()) == "/" then
+  local _sep
+  local mudletHomeDir = getMudletHomeDir()
+  if string.char(mudletHomeDir:byte()) == "/" then
     _sep = "/"
-    else
+  else
     _sep = "\\"
-   end -- if
-  local savePath = getMudletHomeDir() .. _sep .. "keneanung_bashing.lua"
+  end -- if
+  local savePath = mudletHomeDir .. _sep .. "keneanung_bashing.lua"
   table.save(savePath, keneanung.bashing.configuration)
 
 end -- func
 
 keneanung.bashing.load = function()
-  if string.char(getMudletHomeDir():byte()) == "/"
-   then _sep = "/"
-    else _sep = "\\"
-     end -- if
-  local savePath = getMudletHomeDir() .. _sep .. "keneanung_bashing.lua"
+  local _sep
+  local mudletHomeDir = getMudletHomeDir()
+  if string.char(mudletHomeDir:byte()) == "/" then
+    _sep = "/"
+  else
+    _sep = "\\"
+  end -- if
+  local savePath = mudletHomeDir .. _sep .. "keneanung_bashing.lua"
   if (io.exists(savePath)) then
    table.load(savePath, keneanung.bashing.configuration)
   end -- if
 
 end -- func
+
+keneanung.bashing.migrateEmptyAreaPriorities = function()
+  keneanung.bashing.configuration.priorities = keneanung.bashing.configuration.priorities or {}
+
+  local priorities = keneanung.bashing.configuration.priorities
+  local emptyAreaPriorities = priorities[""]
+  if not emptyAreaPriorities then
+    return false
+  end
+
+  local mnemosyne = normalizeAreaName("")
+  priorities[mnemosyne] = priorities[mnemosyne] or {}
+
+  for _, targetName in ipairs(emptyAreaPriorities) do
+    if not table.contains(priorities[mnemosyne], targetName) then
+      table.insert(priorities[mnemosyne], targetName)
+    end
+  end
+
+  priorities[""] = nil
+  keneanung.bashing.save()
+  raiseEvent("keneanung.bashing.settings.changed")
+
+  return true
+end
 
 keneanung.bashing.showConfig = function()
   kecho(
@@ -869,11 +1298,21 @@ keneanung.bashing.showConfig = function()
 
   kecho(
     string.format(
-      "Attack is set to <red>%s<reset>",
-      keneanung.bashing.configuration[class].attackcommand
+      "Attack is set to <red>%s<reset> using strategy <red>%s<reset>",
+      keneanung.bashing.configuration[class].attackcommand,
+      keneanung.bashing.configuration[class].attackStrat
     ),
     "clearCmdLine() appendCmdLine('kconfig bashing attackcommand ')",
     "Set attack."
+  )
+
+  kecho(
+    string.format(
+      "Currently using this attack strategy: <red>%s<reset>",
+      keneanung.bashing.configuration[class].attackStrat
+    ),
+    "clearCmdLine() appendCmdLine('kconfig bashing attackstrat ')",
+    "Set attack strategy to use."
   )
 
   kecho(
@@ -996,10 +1435,15 @@ keneanung.bashing.toggle = function(what, print)
 end
 
 keneanung.bashing.shielded = function(what)
-  if keneanung.bashing.attacking > 0 and what == keneanung.bashing.targetList[keneanung.bashing.attacking].name then
+  local _, relevant = keneanung.bashing.setShield(true, what)
+  if relevant then
     local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
     system.handleShield()
   end
+end
+
+keneanung.bashing.unshielded = function(what)
+  return keneanung.bashing.setShield(false, what)
 end
 
 keneanung.bashing.flee = function()
@@ -1013,6 +1457,10 @@ keneanung.bashing.attackButton = function(toggle, echoback)
   if echoback == nil then echoback = true end
   if (keneanung.bashing.attacking == 0 and toggle ~= false) or toggle then
     if keneanung.bashing.setTarget() then
+      if keneanung.bashing.attacking == 0 then
+        return
+      end
+
       startAttack()
       if echoback then kecho("Nothing will stand in our way.\n") end
     else
@@ -1051,45 +1499,38 @@ keneanung.bashing.nextAttack = function()
   end
 
   if keneanung.bashing.usedBalanceAttack then
+    recordAttackCommand()
+    noteBalanceAttackRetry()
     return true
-  end
-
-  if #keneanung.bashing.pausingAfflictions > 0 then
-    return false
   end
 
   local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
 
   keneanung.bashing.attacks = keneanung.bashing.attacks + 1
+  -- If HP is missing (blackout) make this attack neutral so average doesn't drop.
+  if not (gmcp and gmcp.Char and gmcp.Char.Vitals and gmcp.Char.Vitals.hp) then
+    local prevAttacks = math.max(keneanung.bashing.attacks - 1, 0)
+    if prevAttacks > 0 then
+      local prevAvg = keneanung.bashing.damage / prevAttacks
+      keneanung.bashing.damage = keneanung.bashing.damage + prevAvg
+    end
+  end
 
   if #keneanung.bashing.targetList > 0 then
     local avg = keneanung.bashing.damage / keneanung.bashing.attacks
 
-    local fleeat = keneanung.bashing.calcFleeValue(keneanung.bashing.configuration.fleeing)
-
-    local warnat = keneanung.bashing.calcFleeValue(keneanung.bashing.configuration.warning)
-
-    if avg > keneanung.bashing.lastHealth - fleeat and keneanung.bashing.configuration.autoflee then
-
-      system.notifyFlee(avg)
-
-      system.flee()
-
-    else
-      if avg > keneanung.bashing.lastHealth - warnat then
-
-        system.warnFlee(avg)
-
-      end
-
-      local attack = (keneanung.bashing.shield and keneanung.bashing.configuration[class].autoraze) and "keneanungra" or "keneanungki"
-      send(attack, false)
-      keneanung.bashing.shield = false
-      keneanung.bashing.usedBalanceAttack = true
-      tempTimer( 0.5, "keneanung.bashing.usedBalanceAttack = false")
-      return true
-
+    if keneanung.bashing.evaluateFlee(avg, system) then
+      return false
     end
+
+    local attack = (keneanung.bashing.shield and keneanung.bashing.configuration[class].autoraze) and "razecommand" or "attackcommand"
+    if not performAttack(attack) then return false end
+    -- Ordinary damage (including shield-bypassing attacks) does not remove a shield.
+    if attack == "razecommand" then keneanung.bashing.setShield(false) end
+    keneanung.bashing.balanceAttackRetryAttempt = 0
+    markBalanceAttackUsed()
+    return true
+
   end
 
   keneanung.bashing.clearTarget()
@@ -1098,111 +1539,144 @@ keneanung.bashing.nextAttack = function()
 
 end
 
-local roomItemCallbackWorker = function(event)
-
-  if gmcp.Char.Items[event:match("%w+$")].location ~= "room" or keneanung.bashing.configuration.enabled == false then
+-- Full lists have no room ID. Commit a private room-only snapshot at Room.Info.
+local pendingRoomItems
+local function copyItem(item)
+  local copy = {}
+  for key, value in pairs(item) do copy[key] = value end
+  return copy
+end
+local function mergeRoomItem(snapshot, event, item)
+  local id = type(item) == 'table' and item.id or item
+  if id == nil then return end
+  id = tostring(id)
+  local old = snapshot.byId[id]
+  if event == 'gmcp.Char.Items.Remove' then
+    if old then
+      for i, value in ipairs(snapshot.items) do
+        if tostring(value.id) == id then table.remove(snapshot.items, i); break end
+      end
+      snapshot.byId[id] = nil
+    end
     return
   end
+  if type(item) ~= 'table' then return end
+  local merged = event == 'gmcp.Char.Items.Update' and copyItem(old or {}) or {}
+  for key, value in pairs(item) do merged[key] = value end
+  -- IRE omits attrib when an Update has no flags; do not retain stale mobile/dead flags.
+  if event == 'gmcp.Char.Items.Update' then merged.attrib = item.attrib or '' end
+  snapshot.byId[id] = merged
+  if old then
+    for i, value in ipairs(snapshot.items) do
+      if tostring(value.id) == id then snapshot.items[i] = merged; break end
+    end
+  else snapshot.items[#snapshot.items + 1] = merged end
+end
+local function copyRoomItems(payload)
+  local snapshot = {location = 'room', items = {}, byId = {}}
+  for _, item in ipairs(payload.items or {}) do mergeRoomItem(snapshot, 'gmcp.Char.Items.Add', item) end
+  return snapshot
+end
+local function updatePendingRoomItems(event, payload)
+  if pendingRoomItems then mergeRoomItem(pendingRoomItems, event, payload.item) end
+end
+local roomItemCallbackWorker = function(event, payload, changedRoom)
+  if not (gmcp.Room and gmcp.Room.Info and gmcp.Room.Info.num) then return end
+  payload = payload or gmcp.Char.Items[event:match("%w+$")]
+  if not payload or payload.location ~= 'room' or not keneanung.bashing.configuration.enabled then return end
+  local b = keneanung.bashing
+  local before = b.idOnly(b.targetList)
+  local metadataChanged = false
+  local snapshot
+  if event == 'gmcp.Char.Items.List' then
+    snapshot = copyRoomItems(payload)
+    if changedRoom and not b.configuration.manualTargetting then
+      local stored = roomTargetStore[gmcp.Room.Info.num]
+      if stored then b.targetList = stored.targetList end
+    end
+  else
+    -- Preserve the public array API while indexing confirmed items by normalized ID.
+    snapshot = {items = b.room, byId = b.roomById}
+    if not snapshot.byId then snapshot = copyRoomItems({items = b.room}) end
+    mergeRoomItem(snapshot, event, payload.item)
+  end
+  b.room, b.roomById = snapshot.items, snapshot.byId
+  local targets = {}
+  for i, target in ipairs(b.targetList) do targets[i] = target end
+  b.targetList = targets
 
-  debugMessage(event, { room=keneanung.bashing.room, targetList=keneanung.bashing.targetList })
-
-  local backup = keneanung.bashing.targetList
-  local directAccessBackup = directTargetAccess
-  local before = keneanung.bashing.idOnly(keneanung.bashing.targetList)
-
-  if(event == "gmcp.Char.Items.Add") then
-    local item = gmcp.Char.Items.Add.item
-    keneanung.bashing.room[#keneanung.bashing.room + 1] = item
-    if item.attrib and item.attrib:find("m") and not item.attrib:find("d") then
-      keneanung.bashing.seenDenizen(item.id, item.name)
-      item = keneanung.bashing.getTargetObject(item.id)
-      if not keneanung.bashing.configuration.manualTargetting then
-        keneanung.bashing.addTarget(item)
-      end
+  -- Invalidated targets must use the ordinary removal path, including stopping an attack.
+  for i = #b.targetList, 1, -1 do
+    local target = b.targetList[i]
+    local item = snapshot.byId[tostring(target.id)]
+    if not item or not isAttackableRoomItem(item) then
+      b.removeTarget({id = target.id})
+    elseif target.name ~= item.name then
+      target.name = item.name
+      metadataChanged = true
     end
   end
-
-  if(event == "gmcp.Char.Items.List") then
-    keneanung.bashing.availableTargets = {} 
-    if not keneanung.bashing.configuration.manualTargetting then
-    --restore targets we had when we were in the room last
-      local storedTargets = roomTargetStore[gmcp.Room.Info.num]
-
-      if storedTargets then
-        keneanung.bashing.targetList = storedTargets.targetList
+  b.availableTargets = {}
+  for _, item in ipairs(snapshot.items) do
+    if isAttackableRoomItem(item) then
+      b.availableTargets[item.name] = true
+      local delta = payload.item
+      local deltaId = type(delta) == 'table' and delta.id or delta
+      if event == 'gmcp.Char.Items.List' or tostring(item.id) == tostring(deltaId) then
+        b.seenDenizen(item.id, item.name)
       end
-
-      local targetList = {}
-      -- make sure our targets stay at the same place!
-      for index, targ in ipairs(keneanung.bashing.targetList) do
-        -- still considered a target?
-        if getTargetPrio(targ.name) then
-          -- search if that target possibly left the room
-          local found = false
-          for _, item in ipairs(gmcp.Char.Items.List.items) do
-            if item.id == targ.id then
-              found = true
-              break
-            end
-          end
-          -- still there? Add it in the old place
-          if found then
-            targetList[#targetList + 1] = targ
-          end
-        end
-      end
-      keneanung.bashing.targetList = targetList
-    end
-
-    keneanung.bashing.room = {}
-    for _, item in ipairs(gmcp.Char.Items.List.items) do
-      keneanung.bashing.room[#keneanung.bashing.room + 1] = item
-      if item.attrib and item.attrib:find("m") and not item.attrib:find("d") then
-        keneanung.bashing.seenDenizen(item.id, item.name)
-        item = keneanung.bashing.getTargetObject(item.id)
-        if not keneanung.bashing.configuration.manualTargetting then
-          keneanung.bashing.addTarget(item)
-        end
-      end
+      if not b.configuration.manualTargetting then b.addTarget(item) end
     end
   end
-
-  if(event == "gmcp.Char.Items.Remove") then
-    local item = gmcp.Char.Items.Remove.item
-    for num, itemRoom in ipairs(keneanung.bashing.room) do
-      if (itemRoom.id * 1) == (item.id * 1) then
-        table.remove(keneanung.bashing.room, num)
-        break
+  if metadataChanged then
+    local selected = b.targetList[b.attacking]
+    local selectedId = selected and tostring(selected.id)
+    local positions = {}
+    for i, target in ipairs(b.targetList) do positions[target] = i end
+    table.sort(b.targetList, function(left, right)
+      local lp, rp = getTargetPrio(left.name), getTargetPrio(right.name)
+      if lp == rp then return positions[left] < positions[right] end
+      return lp < rp
+    end)
+    if selectedId then
+      for i, target in ipairs(b.targetList) do
+        if tostring(target.id) == selectedId then b.attacking = i; break end
       end
+      b.refreshAttackAliases()
     end
-
-    keneanung.bashing.removeTarget(item)
   end
-
-  local after = keneanung.bashing.idOnly(keneanung.bashing.targetList)
-
-  debugMessage("got before and after", {before=before, after=after, intersection=table.n_intersection(before, after)})
-
-  if #before == #after and #table.n_intersection(before, after) == #before then
-    keneanung.bashing.targetList = backup
-    directTargetAccess = directAccessBackup
-    return
+  local after = b.idOnly(b.targetList)
+  b.emitEventsIfChanged(before, after)
+  if metadataChanged and not b.difference(before, after) then
+    raiseEvent('keneanung.bashing.targetList.changed')
   end
+end
 
-  keneanung.bashing.emitEventsIfChanged(before, after)
-
-  debugMessage("after", { room=keneanung.bashing.room, targetList=keneanung.bashing.targetList })
+local function commitRoomItems(changedRoom)
+  local snapshot = pendingRoomItems
+  pendingRoomItems = nil
+  if snapshot or changedRoom then
+    roomItemCallbackWorker('gmcp.Char.Items.List', snapshot or {location='room', items={}}, changedRoom)
+  end
 end
 
 keneanung.bashing.roomItemCallback = function(event)
-  if event == "gmcp.Char.Items.Add" or event == "gmcp.Char.Items.Remove" then
-    roomItemCallbackWorker(event)
+  if event ~= 'gmcp.Char.Items.List' and event ~= 'gmcp.Char.Items.Add'
+    and event ~= 'gmcp.Char.Items.Remove' and event ~= 'gmcp.Char.Items.Update' then return end
+  local payload = gmcp.Char.Items[event:match('%w+$')]
+  if not payload or payload.location ~= 'room' then return end
+  if event == 'gmcp.Char.Items.List' then
+    pendingRoomItems = copyRoomItems(payload)
+    return
   end
+  updatePendingRoomItems(event, payload)
+  roomItemCallbackWorker(event, payload)
 end
 
 keneanung.bashing.sysDataSendRequestCallback = function(_, data)
   debugMessage("data gets sent", {data = data})
   local lowerData = data:lower()
+
   if
     lowerData:starts("class switch") or -- class switch
     lowerData:starts("dragonform") or   -- dragon
@@ -1262,13 +1736,18 @@ keneanung.bashing.addTarget = function(item)
 
         debugMessage("addTarget", item)
 
+  if not isAttackableRoomItem(item) then
+    return
+  end
+
   local targetPrio = getTargetPrio(item.name)
 
   if not targetPrio then
     return
   end
 
-  local targetObject = { id = item.id, name = item.name, affs = {} }
+  local itemId = tostring(item.id)
+  local targetObject = { id = itemId, name = item.name, affs = {} }
 
   if #targets == 0 then
     table.insert(targets, targetObject)
@@ -1276,7 +1755,7 @@ keneanung.bashing.addTarget = function(item)
 
     -- Small safeguard against adding something twice
     for _, tar in ipairs(targets) do
-      if tar.id == item.id then
+      if tostring(tar.id) == itemId then
         return
       end
     end
@@ -1310,17 +1789,17 @@ keneanung.bashing.addTarget = function(item)
       insertAt = keneanung.bashing.attacking + 1
     end
 
-    table.insert(targets, insertAt, item)
+    table.insert(targets, insertAt, targetObject)
 
   end
 
-  if directTargetAccess[item.id] then
-    for aff, timer in pairs(directTargetAccess[item.id].affs) do
-      targetObject[aff] = timer
+  if directTargetAccess[itemId] then
+    for aff, timer in pairs(directTargetAccess[itemId].affs) do
+      targetObject.affs[aff] = timer
     end
   end
 
-  directTargetAccess[item.id] = targetObject
+  directTargetAccess[itemId] = targetObject
 
   keneanung.bashing.targetList = targets
 
@@ -1339,15 +1818,18 @@ keneanung.bashing.removeTarget = function(item)
   end
 
   if number then
+    local itemId = tostring(item.id)
     table.remove(targets, number)
     if number <= keneanung.bashing.attacking then
       keneanung.bashing.attacking = keneanung.bashing.attacking - 1
       keneanung.bashing.setTarget()
     end
-    for _, timer in pairs(directTargetAccess[item.id].affs) do
-      killTimer(timer)
+    if directTargetAccess[itemId] then
+      for _, timer in pairs(directTargetAccess[itemId].affs) do
+        killTimer(timer)
+      end
     end
-    directTargetAccess[item.id] = nil
+    directTargetAccess[itemId] = nil
     if keneanung.bashing.attacking == 0 and keneanung.bashing.configuration.manualTargetting then
       waitingForManualTarget = true
       waitingForManualTargetTimer = tempTimer(keneanung.bashing.configuration.waitForManualTarget, function() waitingForManualTarget = false end)
@@ -1372,6 +1854,7 @@ keneanung.bashing.roomMessageCallback = function()
   end
 
   if keneanung.bashing.lastRoom == gmcp.Room.Info.num then
+    commitRoomItems(false)
     return
   end
 
@@ -1389,7 +1872,7 @@ keneanung.bashing.roomMessageCallback = function()
     keneanung.bashing.lastHealth = gmcp.Char.Vitals.hp * 1
   end
 
-  keneanung.bashing.shield = false
+  keneanung.bashing.setShield(false)
   if keneanung.bashing.attacking > 0 then
     keneanung.bashing.clearTarget()
     stopAttack()
@@ -1413,8 +1896,7 @@ keneanung.bashing.roomMessageCallback = function()
 
   keneanung.bashing.lastRoom = gmcp.Room.Info.num
 
-  roomItemCallbackWorker("gmcp.Char.Items.List")  -- update the room item list now, because now we know if we changed the area.
-              -- also be optimistic that there is no other items list in between
+  commitRoomItems(true)
 end
 
 keneanung.bashing.vitalsChangeRecord = function()
@@ -1434,9 +1916,14 @@ keneanung.bashing.vitalsChangeRecord = function()
     keneanung.bashing.lastHealth = gmcp.Char.Vitals.hp * 1
   end
 
+  if keneanung.bashing.configuration.system == "none" and keneanung.bashing.attacking > 0 then
+    refreshAttackAliases()
+  end
+
   for _, stat in ipairs(gmcp.Char.Vitals.charstats) do
     local rageAmount = stat:match("^Rage: (%d+)$")
     if rageAmount then
+---@diagnostic disable-next-line: cast-local-type rageAmount must be an integer due to the pattern above
       rage = tonumber(rageAmount)
       break
     end
@@ -1447,6 +1934,9 @@ keneanung.bashing.vitalsChangeRecord = function()
 end
 
 keneanung.bashing.buttonActionsCallback = function()
+  if keneanung.bashing.configuration.system == "none" and keneanung.bashing.attacking > 0 then
+    refreshAttackAliases()
+  end
   keneanung.bashing.battlerage[keneanung.bashing.configuration[class].rageStrat](rage, battlerageSkills)
 end
 
@@ -1472,10 +1962,14 @@ keneanung.bashing.charStatusCallback = function()
       newClassConfig.autoraze = false
       newClassConfig.razecommand = "none"
       newClassConfig.attackcommand = "kill"
+      newClassConfig.attackStrategies = { command = "kill" }
+      newClassConfig.attackStrat = "command"
       newClassConfig.rageStrat = "simple"
       keneanung.bashing.configuration[class] = newClassConfig
       kecho("Seen new class " .. class .. ". Default config set.")
     end
+    migrateMisplacedAttackStrategyConfig(keneanung.bashing.configuration[class])
+    migrateAttackStrategyConfig(keneanung.bashing.configuration[class])
     keneanung.bashing.setAlias("attackcommand")
     keneanung.bashing.setAlias("razecommand")
     sendGMCP([[Core.Supports.Remove ["IRE.Display"] ]])
@@ -1520,67 +2014,14 @@ keneanung.bashing.charStatusCallback = function()
   lastXp = newXp
 end
 
-local proneAfflictions = {
-  "prone",
-  "stun",
-  "paralysis",
-  "entangled",
-  "webbed",
-  "transfixation",
-  "impaled",
-  "bound",
-  "aeon",
-}
-
-keneanung.bashing.pauseOnAffliction = function(affliction)
-  affliction = affliction:lower()
-  if table.contains(proneAfflictions, affliction) then
-    local pAffs = keneanung.bashing.pausingAfflictions
-    if not table.contains(pAffs, affliction) then
-      pAffs[#pAffs + 1] = affliction
-      local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
-      if system.pause then
-        system.pause()
-      end
-    end
-  end
-end
-
-keneanung.bashing.unpauseOnHealing = function(affliction)
-  affliction = affliction:lower()
-  if table.contains(proneAfflictions, affliction) then
-    local pAffs = keneanung.bashing.pausingAfflictions
-    local index = 0
-    for i, aff in ipairs(pAffs) do
-      if aff == affliction then
-        index = i
-        break
-      end
-    end
-    if index > 0 then
-      table.remove(pAffs, index)
-    end
-    if #pAffs == 0 then
-      local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
-      if system.unpause and keneanung.bashing.attacking > 0 then
-        system.unpause()
-      end
-    end
-  end
-end
-
-keneanung.bashing.afflictionCallback = function(_, origMessage)
-  if origMessage == "gmcp.Char.Afflictions.Add" then
-    keneanung.bashing.pauseOnAffliction(gmcp.Char.Afflictions.Add.name)
-  elseif origMessage == "gmcp.Char.Afflictions.Remove" then
-    keneanung.bashing.unpauseOnHealing(gmcp.Char.Afflictions.Remove[1])
-  end
-end
-
 keneanung.bashing.setCommand = function(command, what)
   keneanung.bashing.configuration[class][command] = what
+  if command == "attackcommand" then
+    migrateAttackStrategyConfig(keneanung.bashing.configuration[class])
+    keneanung.bashing.configuration[class].attackStrategies.command = what
+  end
   kecho(command .. " is now <red>" .. keneanung.bashing.configuration[class][command] .. "<reset>\n" )
-  keneanung.bashing.setAlias(command)
+  refreshAttackAliases()
   keneanung.bashing.save()
   raiseEvent("keneanung.bashing.settings.changed")
 end
@@ -1601,11 +2042,12 @@ keneanung.bashing.setTarget = function()
     if tar ~= nil then
 
       for _, item in ipairs(keneanung.bashing.room) do
-        if item.attrib and item.attrib:find("m") and not item.attrib:find("d") and item.name:lower():find(tar:lower()) then
-          if keneanung.bashing.configuration.targetLoyals or not item.attrib:find("x") then
+        if isAttackableRoomItem(item) and item.name:lower():find(tar:lower()) then
+          if keneanung.bashing.configuration.targetLoyals or not (item.attrib and item.attrib:find("x")) then
             keneanung.bashing.targetList[#keneanung.bashing.targetList + 1]= {
-              id = item.id,
-              name = item.name
+              id = tostring(item.id),
+              name = item.name,
+              affs = {}
             }
             targetSet = true
           end
@@ -1621,8 +2063,12 @@ keneanung.bashing.setTarget = function()
   if keneanung.bashing.attacking == 0 or keneanung.bashing.targetList[keneanung.bashing.attacking].id ~= gmcp.IRE.Target.Info.id then
     keneanung.bashing.attacking = keneanung.bashing.attacking + 1
   end
+  local selected = keneanung.bashing.targetList[keneanung.bashing.attacking]
+  keneanung.bashing.setShield(selected and selected.shield or false)
+  refreshAttackAliases()
   debugMessage("setting target", keneanung.bashing.targetList[keneanung.bashing.attacking])
   sendGMCP('IRE.Target.Set "' .. keneanung.bashing.targetList[keneanung.bashing.attacking].id .. '"')
+  raiseEvent("keneanung.bashing.target.changed", keneanung.bashing.attacking)
         return keneanung.bashing.attacking ~= 0
 end
 
@@ -1632,29 +2078,38 @@ keneanung.bashing.clearTarget = function()
     sendGMCP('IRE.Target.Set "0"')
   end
   keneanung.bashing.attacking = 0
+  keneanung.bashing.setShield(false)
+  refreshAttackAliases()
+  raiseEvent("keneanung.bashing.target.changed", 0)
 end
 
 keneanung.bashing.login = function()
   gmod.enableModule("keneanung.bashing", "IRE.Target")
   sendGMCP([[Core.Supports.Add ["IRE.Target 1"] ]])   -- register the GMCP module independently from gmod.
+  sendGMCP("Char.Items.Inv")
   sendGMCP([[Char.Skills.Get {"group":"attainment"}]])
   local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
   system.setup()
   sessionGains.gold = 0
   sessionGains.experience = 0
   lastGoldChange = nil
-  lastXpChange = nil
   lastGold = nil
 end
 
 keneanung.bashing.setAlias = function(command)
-  local attackCommand
-  if keneanung.bashing.configuration[class][command]:find("&tar") then
-    attackCommand = keneanung.bashing.configuration[class][command]
-  else
-    attackCommand = keneanung.bashing.configuration[class][command] .. " &tar"
+  -- Configuration may not exist yet during profile startup or class changes.
+  if not keneanung.bashing.configuration[class] then return false end
+  local attackCommand = getAliasCommand(command)
+  if not attackCommand then
+    return false
   end
+  if currentAliasCommands[command] == attackCommand then
+    return false
+  end
+
   send(string.format("setalias %s %s", aliases[command], attackCommand), false)
+  currentAliasCommands[command] = attackCommand
+  return true
 end
 
 keneanung.bashing.setSystem = function(systemName)
@@ -1706,14 +2161,63 @@ keneanung.bashing.setRageStrat = function(strategyName)
   kecho("Using <red>" .. strategyName .. "<reset> as battlerage strategy.\n" )
 end
 
+keneanung.bashing.setAttackStrat = function(strategyName)
+
+  if not strategyName then
+    kecho("The following attack strategies are known:")
+    for name, _ in pairs(keneanung.bashing.attacksystem) do
+      kecho("   " .. name, "keneanung.bashing.setAttackStrat('" .. name .. "')", "Set '" .. name .. "' as attack strategy")
+    end
+    echo("\n")
+    return
+  end
+
+  if not keneanung.bashing.attacksystem[strategyName] then
+    kecho("<orange>Attack strategy not changed as '" .. strategyName .. "' is unknown.")
+    return
+  end
+
+  keneanung.bashing.configuration[class].attackStrat = strategyName
+  refreshAttackAliases()
+  keneanung.bashing.save()
+  raiseEvent("keneanung.bashing.settings.changed")
+  kecho("Using <red>" .. strategyName .. "<reset> as attack strategy.\n" )
+end
+
 keneanung.bashing.calcFleeValue = function(configValue)
   local isString = type(configValue) == "string"
   if isString and configValue:ends("%") then
-    return configValue:match("%d+") * gmcp.Char.Vitals.maxhp / 100
+    local pct = tonumber(configValue:match("%d+")) or 0
+    local maxhp = (gmcp and gmcp.Char and gmcp.Char.Vitals and gmcp.Char.Vitals.maxhp) and gmcp.Char.Vitals.maxhp or keneanung.bashing.lastHealth or 100
+    return pct * maxhp / 100
   elseif isString and configValue:ends("d") then
-    return configValue:match("(.-)d") * keneanung.bashing.damage / keneanung.bashing.attacks
+    local d = tonumber(configValue:match("(.-)d")) or 0
+    if keneanung.bashing.attacks == 0 then return 0 end
+    return d * keneanung.bashing.damage / keneanung.bashing.attacks
   else
     return configValue * 1
+  end
+end
+
+
+-- Centralized evaluation for flee/warn decisions.
+-- `estimatedDmg` is the projected damage to compare against thresholds.
+-- Returns true if the system decided to flee (and executed flee), false otherwise.
+keneanung.bashing.evaluateFlee = function(estimatedDmg, system)
+  local fleeat = keneanung.bashing.calcFleeValue(keneanung.bashing.configuration.fleeing)
+  local warnat = keneanung.bashing.calcFleeValue(keneanung.bashing.configuration.warning)
+
+  local currentHp = (gmcp and gmcp.Char and gmcp.Char.Vitals and gmcp.Char.Vitals.hp) and gmcp.Char.Vitals.hp or keneanung.bashing.lastHealth or 0
+
+  if estimatedDmg > currentHp - fleeat and keneanung.bashing.configuration.autoflee then
+    if system.notifyFlee then system.notifyFlee(estimatedDmg) end
+    if system.flee then system.flee() end
+    return true
+  else
+    if estimatedDmg > currentHp - warnat then
+      if system.warnFlee then system.warnFlee(estimatedDmg) end
+    end
+    return false
   end
 end
 
@@ -1755,13 +2259,17 @@ keneanung.bashing.addDenizenAffliction = function(denizen, affliction, own)
     return
   end
 
-  local isTarget = (keneanung.bashing.targetList[keneanung.bashing.attacking].id == denizenObject.id)
+  local target = keneanung.bashing.targetList[keneanung.bashing.attacking]
+  local isTarget = target and target.id == denizenObject.id
 
   denizenObject.affs[affliction] = tempTimer(affObject.timer,
     string.format("keneanung.bashing.removeDenizenAffliction('%s', '%s', %s)", denizenObject.id, affliction, own and "true" or "false"))
 
   kecho(string.format("<%s>%s%s<reset> <green>gained<reset> <%s>%s<reset>", isTarget and "OrangeRed" or "yellow",
     denizenObject.name, isTarget and " (your target)" or "", affObject.colour, affliction))
+  if isTarget then
+    keneanung.bashing.refreshAttackAliases()
+  end
   if own then
     raiseEvent("keneanung.bashing.afflictionGained", denizenObject.id, affliction)
   end
@@ -1783,15 +2291,21 @@ keneanung.bashing.removeDenizenAffliction = function(denizen, affliction, own)
     return
   end
 
-  local isTarget = (keneanung.bashing.targetList[keneanung.bashing.attacking].id == denizenObject.id)
+  local target = keneanung.bashing.targetList[keneanung.bashing.attacking]
+  local isTarget = target and target.id == denizenObject.id
 
-  killTimer(denizenObject.affs[affliction])
+  local timer = denizenObject.affs[affliction]
+  if not timer then return end
+  denizenObject.affs[affliction] = nil
+  killTimer(timer)
   kecho(string.format("<%s>%s%s<reset> <red>lost<reset> <%s>%s<reset>",
     isTarget and "OrangeRed" or "yellow", denizenObject.name, isTarget and " (your target)" or "", affObject.colour, affliction))
+  if isTarget then
+    keneanung.bashing.refreshAttackAliases()
+  end
   if own then
     raiseEvent("keneanung.bashing.afflictionLost", denizenObject.id, affliction)
   end
-  denizenObject.affs[affliction] = nil
 end
 
 keneanung.bashing.getAfflictions = function(denizen)
@@ -1821,6 +2335,41 @@ keneanung.bashing.hasAffliction = function(denizen, affliction)
   end
 
   return denizenObject.affs[affliction] ~= nil
+end
+
+keneanung.bashing.getOwnAfflictions = function()
+  local ret = {}
+  for affliction, _ in pairs(ownAfflictions) do
+    ret[#ret + 1] = affliction
+  end
+
+  return ret
+end
+
+keneanung.bashing.hasOwnAffliction = function(affliction)
+  affliction = normalizeOwnAffliction(affliction)
+  return affliction and ownAfflictions[affliction] ~= nil or false
+end
+
+keneanung.bashing.ownAfflictionsCallback = function(event)
+  if not (gmcp and gmcp.Char and gmcp.Char.Afflictions) then
+    return false
+  end
+
+  local afflictionsPayload = gmcp.Char.Afflictions[event:match("%w+$")]
+  local changed = false
+
+  if event == "gmcp.Char.Afflictions.List" then
+    changed = replaceOwnAfflictions(afflictionsPayload or {})
+  elseif event == "gmcp.Char.Afflictions.Add" then
+    changed = updateOwnAfflictionsFromPayload(afflictionsPayload, true)
+  elseif event == "gmcp.Char.Afflictions.Remove" then
+    changed = updateOwnAfflictionsFromPayload(afflictionsPayload, false)
+  end
+
+  if changed then
+    keneanung.bashing.refreshAttackAliases()
+  end
 end
 
 keneanung.bashing.handleSkillList = function()
@@ -1924,6 +2473,7 @@ keneanung.bashing.printGains = function(which)
   kecho(string.format("You gained <red>%d<reset> levels, <red>%.1f%%<reset> towards the next level and <red>%d<reset> gold during the period '<red>%s<reset>'.", levels, percent, gainsTable.gold, which))
   if gainsTable.stopwatch then
     local time = getStopWatchTime(gainsTable.stopwatch)
+---@diagnostic disable-next-line: undefined-field math.mod does exist
     kecho(string.format("The period was <red>%d<reset>h <red>%d<reset>min and <red>%.3f<reset> sec long.", math.floor(time / 3600), math.floor( math.mod(time, 3600) / 60), math.mod(time, 60)))
   end
 end
@@ -1999,13 +2549,14 @@ local doImport = function(importTable)
 
   --do the import
   for area,_ in pairs(importTable) do
+    local normalizedArea = normalizeAreaName(area)
     if #importTable[area] > 0 then
-      keneanung.bashing.configuration.priorities[area] = keneanung.bashing.configuration.priorities[area] or {}
+      keneanung.bashing.configuration.priorities[normalizedArea] = keneanung.bashing.configuration.priorities[normalizedArea] or {}
       somethingChanged = true
     end
     for _, denizenString in pairs(importTable[area]) do
-      if not table.contains(keneanung.bashing.configuration.priorities[area],denizenString) then
-        table.insert(keneanung.bashing.configuration.priorities[area], denizenString)
+      if not table.contains(keneanung.bashing.configuration.priorities[normalizedArea],denizenString) then
+        table.insert(keneanung.bashing.configuration.priorities[normalizedArea], denizenString)
       somethingChanged = true
       end
     end
@@ -2024,7 +2575,7 @@ keneanung.bashing.export = function()
   local directory = invokeFileDialog(false, "Which file do you want to export your priorities to?")
   if directory ~= "" then -- If a folder was provided
     table.save(directory .. "/Bashing-Export.lua", keneanung.bashing.configuration.priorities) -- Exporting to folder specified
-    kecho("Have exported priorities to <red>" .. path .. "/Bashing-Export.lua<reset>") -- Messaging user
+    kecho("Have exported priorities to <red>" .. directory .. "/Bashing-Export.lua<reset>") -- Messaging user
   end
 end
 
@@ -2054,7 +2605,13 @@ keneanung.bashing.manuallyTarget = function(what)
 end
 
 keneanung.bashing.load()
+keneanung.bashing.migrateEmptyAreaPriorities()
 for _, file in ipairs(keneanung.bashing.configuration.filesToLoad) do
   dofile(file)
 end
+-- Keep the fade listener in core Lua so module exports cannot drop it.
+keneanung.bashing.shieldFadeTrigger = tempRegexTrigger(
+  [[^The magical shield surrounding (.+) fades away\.$]],
+  function() keneanung.bashing.unshielded(matches[2]) end
+)
 tempTimer(0, [[raiseEvent("keneanung.bashing.loaded")]])
