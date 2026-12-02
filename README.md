@@ -90,7 +90,8 @@ end
 
 When using stock server-side queueing (`kconfig bashing system none`), attacks are still queued through the aliases
 `keneanungki` and `keneanungra`. The basher refreshes those aliases while the queued command is pending so the final attack
-can still change during the round.
+can still change during the round. Queued shield breakers use the configured `razecommand`. A strategy can return
+`false` or `nil` to skip a direct attack or replace the queued damage command with the idle alias.
 
 Built-in refreshes already happen when these states change:
 
@@ -492,6 +493,23 @@ Tool creators
   GithubDocSync)
 - Github user @chjj for the [marked Project](https://github.com/chjj/marked) (used in GithubDocSync)
 
+
+Shield state and attack strategies
+---------------------------------
+
+The core tracks shielding on the selected target. Shield formation, rebound, and
+shield-fading text update it through `keneanung.bashing.setShield(present, denizen)`.
+The optional denizen name or ID rejects observations for other targets. The setter
+returns `(changed, relevant)`; duplicate observations do not repeat refresh events.
+
+Every shield-state transition synchronously refreshes the attack aliases and raises
+`keneanung.bashing.shield.changed` with the target ID (or an empty string) and boolean
+state. Custom queue adapters should use this setter rather than assigning `shield`.
+Named attack strategies resolve for server aliases with any queue system; raze aliases
+continue to use the configured raze command. `supportsDynamicAliases` advertises this
+capability to adapters. Automatic razing remains controlled by its existing settings.
+
+Run `lua5.1 tests/shield_tracking.lua` to verify the core without game transmission.
 # Room content ordering
 
 Confirmed room contents are indexed by normalized item ID in `roomById`; the
@@ -509,3 +527,4 @@ separately from inventory packets. Add/Remove updates remain immediate and are
 also accumulated in a pending snapshot. A changed location without fresh room
 contents clears the room targets instead of replaying an older list. Standalone
 room refresh lists remain pending until the next location update; no timer is
+used to guess their room. Regression: `lua5.1 tests/room_sync.lua`.

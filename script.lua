@@ -85,6 +85,9 @@ local BALANCE_ATTACK_RESET_DELAYS = { 0, 0.1, 0.2, 0.5 }
 
 ---@diagnostic disable-next-line: lowercase-global
 keneanung = keneanung or {}
+if keneanung.bashing and keneanung.bashing.shieldFadeTrigger then
+  killTrigger(keneanung.bashing.shieldFadeTrigger)
+end
 keneanung.bashing = {}
 keneanung.bashing.availableTargets = {}
 keneanung.bashing.configuration = {}
@@ -388,11 +391,10 @@ local sortProvokeBattlerage = function()
 end
 
 local function normalizeAttackCommand(command)
-  if command:find("&tar") then
-    return command
-  end
-
-  return command .. " &tar"
+  if not command or command == "" or command == "none" then return false end
+  -- Achaea uses the server target when omitted. Preserve explicit placeholders
+  -- for commands which require the target between other arguments.
+  return command
 end
 
 local function getConfiguredAttackCommand(commandName)
@@ -400,6 +402,7 @@ local function getConfiguredAttackCommand(commandName)
 end
 
 local function formatAttackCommand(command)
+  if not command then return false end
   if keneanung.bashing.attacking > 0 then
     return command:gsub("&tar", keneanung.bashing.targetList[keneanung.bashing.attacking].id)
   end
@@ -487,16 +490,19 @@ local function replaceOwnAfflictions(afflictionList)
 end
 
 local function getAliasCommand(commandName)
+  if not keneanung.bashing.targetList[keneanung.bashing.attacking] then
+    return "echo Bashing idle"
+  end
   if
-    keneanung.bashing.configuration.system == "none" and
+    commandName == "attackcommand" and
     getAttackStrategyName() ~= "command" and
     keneanung.bashing.attacking > 0 and
     keneanung.bashing.targetList[keneanung.bashing.attacking]
   then
-    return getAttackCommand(commandName)
+    return getAttackCommand(commandName) or "echo Bashing idle"
   end
 
-  return getConfiguredAttackCommand(commandName)
+  return getConfiguredAttackCommand(commandName) or "echo Bashing shield breaker disabled"
 end
 
 local function refreshAttackAliases()
@@ -504,13 +510,35 @@ local function refreshAttackAliases()
   keneanung.bashing.setAlias("razecommand")
 end
 
+-- Queue adapters may use the same server aliases; strategy resolution is not
+-- restricted to the built-in none queue.
 keneanung.bashing.refreshAttackAliases = function()
-  if keneanung.bashing.configuration.system ~= "none" then
-    return false
-  end
-
   refreshAttackAliases()
   return true
+end
+keneanung.bashing.supportsDynamicAliases = true
+
+-- One shield-state transition path for text triggers, adapters and target changes.
+-- The second return value indicates whether the observation belongs to our target.
+keneanung.bashing.setShield = function(present, denizen)
+  local bashing = keneanung.bashing
+  local target = bashing.targetList[bashing.attacking]
+  if denizen ~= nil then
+    local name = tostring(denizen):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if not target or (name ~= tostring(target.id):lower() and name ~= tostring(target.name):lower()) then
+      return false, false
+    end
+  end
+  present = not not present
+  local changed = (not not bashing.shield) ~= present
+  bashing.shield = present
+  if target then target.shield = present end
+  if changed then
+    -- Refresh synchronously: do not wait for a later vitals packet or timer.
+    bashing.refreshAttackAliases()
+    raiseEvent("keneanung.bashing.shield.changed", target and target.id or "", present)
+  end
+  return changed, true
 end
 
 local function migrateAttackStrategyConfig(classConfig)
@@ -582,21 +610,6 @@ local requestAllSkillDetails = function()
 end
 
 local migrateTo1Point8 = function()
-  if keneanung.bashing.configuration.attackcommand then
-    local migratedConfig = {}
-    migratedConfig.attackcommand = keneanung.bashing.configuration.attackcommand
-    keneanung.bashing.configuration.attackcommand = nil
-    migratedConfig.autoraze = keneanung.bashing.configuration.autoraze
-    keneanung.bashing.configuration.autoraze = nil
-    migratedConfig.razecommand = keneanung.bashing.configuration.razecommand
-    keneanung.bashing.configuration.razecommand = nil
-    migratedConfig.rageStrat = keneanung.bashing.configuration.rageStrat
-    keneanung.bashing.configuration.rageStrat = nil
-    migratedConfig.autorageraze = keneanung.bashing.configuration.autorageraze
-    keneanung.bashing.configuration.autorageraze = nil
-
-    raiseEvent("keneanung.bashing.settings.changed")
-  end
 
   migrateMisplacedAttackStrategyConfig(keneanung.bashing.configuration[class])
 
@@ -648,7 +661,7 @@ keneanung.bashing.systems.svo = {
   end,
 
   handleShield = function()
-    keneanung.bashing.shield = true
+    keneanung.bashing.setShield(true)
   end,
 
   setup = function()
@@ -722,7 +735,7 @@ keneanung.bashing.systems.wundersys = {
         wsys.dofirst(command, 1)
       end
     end
-    keneanung.bashing.shield = true
+    keneanung.bashing.setShield(true)
   end,
 
   brokeShield = function()
@@ -768,7 +781,7 @@ keneanung.bashing.systems.wundersys = {
   doActionRun = function(_, command)
     local razecommand = getAttackCommand("razecommand")
     if command == razecommand then
-      keneanung.bashing.shield = false
+      keneanung.bashing.setShield(false)
     end
   end,
 
@@ -794,6 +807,7 @@ keneanung.bashing.systems.none = {
     if keneanung.bashing.attacking > 0 then
 
       if keneanung.bashing.usedBalanceAttack and not keneanung.bashing.systems.none.firstAttack then
+        recordAttackCommand()
         noteBalanceAttackRetry()
         scheduleBalanceAttackRetry(keneanung.bashing.systems.none.doAttack)
         return true
@@ -829,7 +843,7 @@ keneanung.bashing.systems.none = {
   end,
 
   handleShield = function()
-    keneanung.bashing.shield = true
+    keneanung.bashing.setShield(true)
     if keneanung.bashing.configuration[class].autoraze then
       refreshAttackAliases()
       send("queue prepend freestand keneanungra", false)
@@ -871,7 +885,7 @@ keneanung.bashing.systems.none = {
         if matches[2] == "KENEANUNGKI" then
           keneanung.bashing.systems.none.doAttack()
         else
-          keneanung.bashing.shield = false
+          keneanung.bashing.setShield(false)
         end
       end
       ]])
@@ -906,7 +920,7 @@ local function rageRazeFunction()
   if keneanung.bashing.shield then
     if keneanung.bashing.configuration[class].autorageraze and keneanung.bashing.rageAvailable(3) then
       send(battlerageSkills[3].command:format(keneanung.bashing.targetList[keneanung.bashing.attacking].id), false)
-      keneanung.bashing.shield = false
+      keneanung.bashing.setShield(false)
       local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
       if system.brokeShield then
         system.brokeShield()
@@ -1421,18 +1435,15 @@ keneanung.bashing.toggle = function(what, print)
 end
 
 keneanung.bashing.shielded = function(what)
-  if keneanung.bashing.attacking > 0 and what == keneanung.bashing.targetList[keneanung.bashing.attacking].name then
+  local _, relevant = keneanung.bashing.setShield(true, what)
+  if relevant then
     local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
     system.handleShield()
-    keneanung.bashing.refreshAttackAliases()
   end
 end
 
 keneanung.bashing.unshielded = function(what)
-  if keneanung.bashing.attacking > 0 and what == keneanung.bashing.targetList[keneanung.bashing.attacking].name then
-    keneanung.bashing.shield = false
-    keneanung.bashing.refreshAttackAliases()
-  end
+  return keneanung.bashing.setShield(false, what)
 end
 
 keneanung.bashing.flee = function()
@@ -1488,6 +1499,7 @@ keneanung.bashing.nextAttack = function()
   end
 
   if keneanung.bashing.usedBalanceAttack then
+    recordAttackCommand()
     noteBalanceAttackRetry()
     return true
   end
@@ -1512,8 +1524,9 @@ keneanung.bashing.nextAttack = function()
     end
 
     local attack = (keneanung.bashing.shield and keneanung.bashing.configuration[class].autoraze) and "razecommand" or "attackcommand"
-    performAttack(attack)
-    keneanung.bashing.shield = false
+    if not performAttack(attack) then return false end
+    -- Ordinary damage (including shield-bypassing attacks) does not remove a shield.
+    if attack == "razecommand" then keneanung.bashing.setShield(false) end
     keneanung.bashing.balanceAttackRetryAttempt = 0
     markBalanceAttackUsed()
     return true
@@ -1859,7 +1872,7 @@ keneanung.bashing.roomMessageCallback = function()
     keneanung.bashing.lastHealth = gmcp.Char.Vitals.hp * 1
   end
 
-  keneanung.bashing.shield = false
+  keneanung.bashing.setShield(false)
   if keneanung.bashing.attacking > 0 then
     keneanung.bashing.clearTarget()
     stopAttack()
@@ -2050,9 +2063,12 @@ keneanung.bashing.setTarget = function()
   if keneanung.bashing.attacking == 0 or keneanung.bashing.targetList[keneanung.bashing.attacking].id ~= gmcp.IRE.Target.Info.id then
     keneanung.bashing.attacking = keneanung.bashing.attacking + 1
   end
+  local selected = keneanung.bashing.targetList[keneanung.bashing.attacking]
+  keneanung.bashing.setShield(selected and selected.shield or false)
   refreshAttackAliases()
   debugMessage("setting target", keneanung.bashing.targetList[keneanung.bashing.attacking])
   sendGMCP('IRE.Target.Set "' .. keneanung.bashing.targetList[keneanung.bashing.attacking].id .. '"')
+  raiseEvent("keneanung.bashing.target.changed", keneanung.bashing.attacking)
         return keneanung.bashing.attacking ~= 0
 end
 
@@ -2062,7 +2078,9 @@ keneanung.bashing.clearTarget = function()
     sendGMCP('IRE.Target.Set "0"')
   end
   keneanung.bashing.attacking = 0
+  keneanung.bashing.setShield(false)
   refreshAttackAliases()
+  raiseEvent("keneanung.bashing.target.changed", 0)
 end
 
 keneanung.bashing.login = function()
@@ -2079,6 +2097,8 @@ keneanung.bashing.login = function()
 end
 
 keneanung.bashing.setAlias = function(command)
+  -- Configuration may not exist yet during profile startup or class changes.
+  if not keneanung.bashing.configuration[class] then return false end
   local attackCommand = getAliasCommand(command)
   if not attackCommand then
     return false
@@ -2239,7 +2259,8 @@ keneanung.bashing.addDenizenAffliction = function(denizen, affliction, own)
     return
   end
 
-  local isTarget = (keneanung.bashing.targetList[keneanung.bashing.attacking].id == denizenObject.id)
+  local target = keneanung.bashing.targetList[keneanung.bashing.attacking]
+  local isTarget = target and target.id == denizenObject.id
 
   denizenObject.affs[affliction] = tempTimer(affObject.timer,
     string.format("keneanung.bashing.removeDenizenAffliction('%s', '%s', %s)", denizenObject.id, affliction, own and "true" or "false"))
@@ -2270,9 +2291,13 @@ keneanung.bashing.removeDenizenAffliction = function(denizen, affliction, own)
     return
   end
 
-  local isTarget = (keneanung.bashing.targetList[keneanung.bashing.attacking].id == denizenObject.id)
+  local target = keneanung.bashing.targetList[keneanung.bashing.attacking]
+  local isTarget = target and target.id == denizenObject.id
 
-  killTimer(denizenObject.affs[affliction])
+  local timer = denizenObject.affs[affliction]
+  if not timer then return end
+  denizenObject.affs[affliction] = nil
+  killTimer(timer)
   kecho(string.format("<%s>%s%s<reset> <red>lost<reset> <%s>%s<reset>",
     isTarget and "OrangeRed" or "yellow", denizenObject.name, isTarget and " (your target)" or "", affObject.colour, affliction))
   if isTarget then
@@ -2281,7 +2306,6 @@ keneanung.bashing.removeDenizenAffliction = function(denizen, affliction, own)
   if own then
     raiseEvent("keneanung.bashing.afflictionLost", denizenObject.id, affliction)
   end
-  denizenObject.affs[affliction] = nil
 end
 
 keneanung.bashing.getAfflictions = function(denizen)
@@ -2585,4 +2609,9 @@ keneanung.bashing.migrateEmptyAreaPriorities()
 for _, file in ipairs(keneanung.bashing.configuration.filesToLoad) do
   dofile(file)
 end
+-- Keep the fade listener in core Lua so module exports cannot drop it.
+keneanung.bashing.shieldFadeTrigger = tempRegexTrigger(
+  [[^The magical shield surrounding (.+) fades away\.$]],
+  function() keneanung.bashing.unshielded(matches[2]) end
+)
 tempTimer(0, [[raiseEvent("keneanung.bashing.loaded")]])
