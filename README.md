@@ -369,8 +369,25 @@ end
 The callback receives `"attackcommand"` or `"razecommand"` and the selected target object. Return a
 fully formatted command string, using `target.id` wherever the command needs an explicit target ID.
 Use `b.attacksystem.command(commandName, target)` to fall back to the configured direct command,
-including its `&tar` substitution. Return `false` or `nil` to decline the action. Keep the callback
-free of side effects because Bashing can evaluate it several times while refreshing the queue.
+including its `&tar` substitution. Return `false` or `nil` to decline the action.
+
+A strategy can keep its own state in Lua locals or tables. It can update that state in the
+callback or in its own Mudlet triggers and event handlers. Bashing can ask for a new command
+several times before an attack runs. Update state that depends on a command running or succeeding
+from an observation of that action.
+
+#### When Bashing asks for a new command
+
+With an active target, Bashing calls the selected custom strategy again for `attackcommand` when
+it refreshes the damage alias. It does this after selecting a target, changing the target's shield
+state, adding or removing a tracked affliction on that target, or updating your own affliction set
+from GMCP. Bashing applies the state change before calling the strategy. Each call returns the
+command to put in the alias, so a pending server-queued attack can use the updated command.
+Clearing the target puts both aliases into their idle state.
+
+If a trigger or event handler updates state that your plugin tracks itself, call
+`b.refreshAttackAliases()` after the update to ask Bashing to recompute the alias immediately.
+For an attack that Bashing sends directly, it calls the strategy when choosing the command to send.
 
 #### Direct commands and server aliases
 
@@ -402,9 +419,7 @@ The tracked denizen affliction names are `weakness`, `sensitivity`, `recklessnes
 `clumsiness`, `inhibit`, `charm`, `stun`, and `amnesia`. Your own affliction list comes from GMCP
 and can include other names.
 
-Bashing refreshes aliases on target selection or clearing, shield transitions, selected-denizen
-affliction changes, and changes to your GMCP affliction set. Use the strategy callback itself to
-read the latest state. An integration can listen for `keneanung.bashing.target.changed`
+An integration can listen for `keneanung.bashing.target.changed`
 with the selected list index (`0` when cleared), `keneanung.bashing.shield.changed` with the target ID
 (or an empty string) and the new shield boolean, and the denizen affliction events described in
 [Events](#events).
