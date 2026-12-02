@@ -1526,108 +1526,138 @@ keneanung.bashing.nextAttack = function()
 
 end
 
-local roomItemCallbackWorker = function(event)
-
-  if gmcp.Char.Items[event:match("%w+$")].location ~= "room" or keneanung.bashing.configuration.enabled == false then
+-- Full lists have no room ID. Commit a private room-only snapshot at Room.Info.
+local pendingRoomItems
+local function copyItem(item)
+  local copy = {}
+  for key, value in pairs(item) do copy[key] = value end
+  return copy
+end
+local function mergeRoomItem(snapshot, event, item)
+  local id = type(item) == 'table' and item.id or item
+  if id == nil then return end
+  id = tostring(id)
+  local old = snapshot.byId[id]
+  if event == 'gmcp.Char.Items.Remove' then
+    if old then
+      for i, value in ipairs(snapshot.items) do
+        if tostring(value.id) == id then table.remove(snapshot.items, i); break end
+      end
+      snapshot.byId[id] = nil
+    end
     return
   end
+  if type(item) ~= 'table' then return end
+  local merged = event == 'gmcp.Char.Items.Update' and copyItem(old or {}) or {}
+  for key, value in pairs(item) do merged[key] = value end
+  -- IRE omits attrib when an Update has no flags; do not retain stale mobile/dead flags.
+  if event == 'gmcp.Char.Items.Update' then merged.attrib = item.attrib or '' end
+  snapshot.byId[id] = merged
+  if old then
+    for i, value in ipairs(snapshot.items) do
+      if tostring(value.id) == id then snapshot.items[i] = merged; break end
+    end
+  else snapshot.items[#snapshot.items + 1] = merged end
+end
+local function copyRoomItems(payload)
+  local snapshot = {location = 'room', items = {}, byId = {}}
+  for _, item in ipairs(payload.items or {}) do mergeRoomItem(snapshot, 'gmcp.Char.Items.Add', item) end
+  return snapshot
+end
+local function updatePendingRoomItems(event, payload)
+  if pendingRoomItems then mergeRoomItem(pendingRoomItems, event, payload.item) end
+end
+local roomItemCallbackWorker = function(event, payload, changedRoom)
+  if not (gmcp.Room and gmcp.Room.Info and gmcp.Room.Info.num) then return end
+  payload = payload or gmcp.Char.Items[event:match("%w+$")]
+  if not payload or payload.location ~= 'room' or not keneanung.bashing.configuration.enabled then return end
+  local b = keneanung.bashing
+  local before = b.idOnly(b.targetList)
+  local metadataChanged = false
+  local snapshot
+  if event == 'gmcp.Char.Items.List' then
+    snapshot = copyRoomItems(payload)
+    if changedRoom and not b.configuration.manualTargetting then
+      local stored = roomTargetStore[gmcp.Room.Info.num]
+      if stored then b.targetList = stored.targetList end
+    end
+  else
+    -- Preserve the public array API while indexing confirmed items by normalized ID.
+    snapshot = {items = b.room, byId = b.roomById}
+    if not snapshot.byId then snapshot = copyRoomItems({items = b.room}) end
+    mergeRoomItem(snapshot, event, payload.item)
+  end
+  b.room, b.roomById = snapshot.items, snapshot.byId
+  local targets = {}
+  for i, target in ipairs(b.targetList) do targets[i] = target end
+  b.targetList = targets
 
-  debugMessage(event, { room=keneanung.bashing.room, targetList=keneanung.bashing.targetList })
-
-  local backup = keneanung.bashing.targetList
-  local directAccessBackup = directTargetAccess
-  local before = keneanung.bashing.idOnly(keneanung.bashing.targetList)
-
-  if(event == "gmcp.Char.Items.Add") then
-    local item = gmcp.Char.Items.Add.item
-    keneanung.bashing.room[#keneanung.bashing.room + 1] = item
+  -- Invalidated targets must use the ordinary removal path, including stopping an attack.
+  for i = #b.targetList, 1, -1 do
+    local target = b.targetList[i]
+    local item = snapshot.byId[tostring(target.id)]
+    if not item or not isAttackableRoomItem(item) then
+      b.removeTarget({id = target.id})
+    elseif target.name ~= item.name then
+      target.name = item.name
+      metadataChanged = true
+    end
+  end
+  b.availableTargets = {}
+  for _, item in ipairs(snapshot.items) do
     if isAttackableRoomItem(item) then
-      keneanung.bashing.seenDenizen(item.id, item.name)
-      if not keneanung.bashing.configuration.manualTargetting then
-        keneanung.bashing.addTarget(item)
+      b.availableTargets[item.name] = true
+      local delta = payload.item
+      local deltaId = type(delta) == 'table' and delta.id or delta
+      if event == 'gmcp.Char.Items.List' or tostring(item.id) == tostring(deltaId) then
+        b.seenDenizen(item.id, item.name)
       end
+      if not b.configuration.manualTargetting then b.addTarget(item) end
     end
   end
-
-  if(event == "gmcp.Char.Items.List") then
-    keneanung.bashing.availableTargets = {} 
-    if not keneanung.bashing.configuration.manualTargetting then
-    --restore targets we had when we were in the room last
-      local storedTargets = roomTargetStore[gmcp.Room.Info.num]
-
-      if storedTargets then
-        keneanung.bashing.targetList = storedTargets.targetList
+  if metadataChanged then
+    local selected = b.targetList[b.attacking]
+    local selectedId = selected and tostring(selected.id)
+    local positions = {}
+    for i, target in ipairs(b.targetList) do positions[target] = i end
+    table.sort(b.targetList, function(left, right)
+      local lp, rp = getTargetPrio(left.name), getTargetPrio(right.name)
+      if lp == rp then return positions[left] < positions[right] end
+      return lp < rp
+    end)
+    if selectedId then
+      for i, target in ipairs(b.targetList) do
+        if tostring(target.id) == selectedId then b.attacking = i; break end
       end
-
-      local targetList = {}
-      -- make sure our targets stay at the same place!
-      for index, targ in ipairs(keneanung.bashing.targetList) do
-        -- still considered a target?
-        if getTargetPrio(targ.name) then
-          -- search if that target possibly left the room
-          local found = false
-          for _, item in ipairs(gmcp.Char.Items.List.items) do
-            if tostring(item.id) == tostring(targ.id) and isAttackableRoomItem(item, targ.name) then
-              found = true
-              break
-            end
-          end
-          -- still there? Add it in the old place
-          if found then
-            targetList[#targetList + 1] = targ
-          end
-        end
-      end
-      keneanung.bashing.targetList = targetList
-    end
-
-    keneanung.bashing.room = {}
-    for _, item in ipairs(gmcp.Char.Items.List.items) do
-      keneanung.bashing.room[#keneanung.bashing.room + 1] = item
-      if isAttackableRoomItem(item) then
-        keneanung.bashing.seenDenizen(item.id, item.name)
-        if not keneanung.bashing.configuration.manualTargetting then
-          keneanung.bashing.addTarget(item)
-        end
-      end
+      b.refreshAttackAliases()
     end
   end
-
-  if(event == "gmcp.Char.Items.Remove") then
-    local item = gmcp.Char.Items.Remove.item
-    for num, itemRoom in ipairs(keneanung.bashing.room) do
-      if (itemRoom.id * 1) == (item.id * 1) then
-        table.remove(keneanung.bashing.room, num)
-        break
-      end
-    end
-
-    keneanung.bashing.removeTarget(item)
+  local after = b.idOnly(b.targetList)
+  b.emitEventsIfChanged(before, after)
+  if metadataChanged and not b.difference(before, after) then
+    raiseEvent('keneanung.bashing.targetList.changed')
   end
+end
 
-  local after = keneanung.bashing.idOnly(keneanung.bashing.targetList)
-
-  debugMessage("got before and after", {before=before, after=after, intersection=table.n_intersection(before, after)})
-
-  if #before == #after and #table.n_intersection(before, after) == #before then
-    keneanung.bashing.targetList = backup
-    directTargetAccess = directAccessBackup
-    return
+local function commitRoomItems(changedRoom)
+  local snapshot = pendingRoomItems
+  pendingRoomItems = nil
+  if snapshot or changedRoom then
+    roomItemCallbackWorker('gmcp.Char.Items.List', snapshot or {location='room', items={}}, changedRoom)
   end
-
-  keneanung.bashing.emitEventsIfChanged(before, after)
-
-  debugMessage("after", { room=keneanung.bashing.room, targetList=keneanung.bashing.targetList })
 end
 
 keneanung.bashing.roomItemCallback = function(event)
-  if event == "gmcp.Char.Items.Add" or event == "gmcp.Char.Items.Remove" or event == "gmcp.Char.Items.List" or event == "gmcp.Char.Items.Update" then
-    local payload = gmcp.Char.Items[event:match("%w+$")]
-    if payload and payload.location == "inv" then
-      return
-    end
-    roomItemCallbackWorker(event)
+  if event ~= 'gmcp.Char.Items.List' and event ~= 'gmcp.Char.Items.Add'
+    and event ~= 'gmcp.Char.Items.Remove' and event ~= 'gmcp.Char.Items.Update' then return end
+  local payload = gmcp.Char.Items[event:match('%w+$')]
+  if not payload or payload.location ~= 'room' then return end
+  if event == 'gmcp.Char.Items.List' then
+    pendingRoomItems = copyRoomItems(payload)
+    return
   end
+  updatePendingRoomItems(event, payload)
+  roomItemCallbackWorker(event, payload)
 end
 
 keneanung.bashing.sysDataSendRequestCallback = function(_, data)
@@ -1811,6 +1841,7 @@ keneanung.bashing.roomMessageCallback = function()
   end
 
   if keneanung.bashing.lastRoom == gmcp.Room.Info.num then
+    commitRoomItems(false)
     return
   end
 
@@ -1852,8 +1883,7 @@ keneanung.bashing.roomMessageCallback = function()
 
   keneanung.bashing.lastRoom = gmcp.Room.Info.num
 
-  roomItemCallbackWorker("gmcp.Char.Items.List")  -- update the room item list now, because now we know if we changed the area.
-              -- also be optimistic that there is no other items list in between
+  commitRoomItems(true)
 end
 
 keneanung.bashing.vitalsChangeRecord = function()

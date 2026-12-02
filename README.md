@@ -491,3 +491,21 @@ Tool creators
 - Webtoolkit for their [Base64 Javascript implementation](http://www.webtoolkit.info/javascript-base64.html) (used in
   GithubDocSync)
 - Github user @chjj for the [marked Project](https://github.com/chjj/marked) (used in GithubDocSync)
+
+# Room content ordering
+
+Confirmed room contents are indexed by normalized item ID in `roomById`; the
+existing `room` array remains available to callers. Add upserts complete records,
+Remove is idempotent, and Update merges changed fields and immediately reevaluates
+target eligibility. An omitted `attrib` in an Update clears previous flags, as
+IRE uses omission for flag-less items. Renames update target priority without
+losing the selected target's ID. Manual mode removes invalid targets but does
+not automatically add new ones. Pending snapshots receive the same deltas.
+Regression: `lua5.1 tests/room_deltas.lua`.
+
+Full `Char.Items.List` room snapshots are deferred until `Room.Info`, restoring
+the original contents-before-location behavior. Room snapshots are copied
+separately from inventory packets. Add/Remove updates remain immediate and are
+also accumulated in a pending snapshot. A changed location without fresh room
+contents clears the room targets instead of replaying an older list. Standalone
+room refresh lists remain pending until the next location update; no timer is
