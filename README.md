@@ -71,44 +71,7 @@ The system supports the setting of custom attack command. To do so, use the alia
 `kconfig bashing attackcommand <your command>`. You can use the slash (`/`) to separate multiple commands that should be used
 at once. For example 2 handed knights might want to use `kconfig bashing attackcommand battlefury focus speed/kill`.
 
-Normal attacks can also be selected through attack strategy functions, similar to battlerage strategies. The default
-strategy is `command`, which keeps using `attackcommand` exactly as before. To switch strategies, use
-`kconfig bashing attackstrat <name>`.
-
-Custom attack strategies live in `keneanung.bashing.attacksystem`. They receive the command type (`attackcommand` or
-`razecommand`) and the current target object, and should return the fully formatted command string to execute. For example:
-
-```lua
-keneanung.bashing.attacksystem.example = function(commandName, target)
-  if commandName == "razecommand" then
-    return "smash " .. target.id
-  end
-
-  return "kill " .. target.id
-end
-```
-
-When using stock server-side queueing (`kconfig bashing system none`), attacks are still queued through the aliases
-`keneanungki` and `keneanungra`. The basher refreshes those aliases while the queued command is pending so the final attack
-can still change during the round. Queued shield breakers use the configured `razecommand`. A strategy can return
-`false` or `nil` to skip a direct attack or replace the queued damage command with the idle alias.
-
-Built-in refreshes already happen when these states change:
-
-- the current target gains an affliction
-- the current target loses an affliction
-- the current target gains shield through `keneanung.bashing.shielded(...)`
-- you gain an affliction through the GMCP affliction callback
-- you lose an affliction through the GMCP affliction callback
-
-If you have additional triggers that can change the correct attack, call:
-
-- `keneanung.bashing.refreshAttackAliases()` to recompute both queued attack aliases immediately
-- `keneanung.bashing.shielded(targetName)` if your trigger detected that the current denizen gained shield
-- `keneanung.bashing.unshielded(targetName)` if your trigger detected that the current denizen lost shield
-
-For server-side queueing, custom attack strategies may return multi-command strings separated by `/`. The aliases are what
-the queue stores; the alias body is what gets refreshed during the round.
+For dynamic attack selection, see [Attack strategies](#attack-strategies).
 
 Shield handling
 ---------------
@@ -192,7 +155,7 @@ about those.
 
 The basher allows for denizen affliction tracking through the functions 
 `keneanung.bashing.addDenizenAffliction(id, affName, raiseEvent)` and
-`keneanung.bashing.removeDenizenAffliction(id, addName, raiseEvent)`. Those
+`keneanung.bashing.removeDenizenAffliction(id, affName, raiseEvent)`. Those
 functions echo the affliction to the user and associate the affliction with the
 target. That way you can access the current affliction state of your target with
 `keneanung.bashing.targetList[keneanung.bashing.attacking].affs`, of a general
@@ -236,14 +199,6 @@ left after subtracting the current damage from the current health).
 
 The script comes with three strategies to use battlerage abilities: `none`, `simple` and `simplereverse`. Each one will be
 described here.
-
-### The attack strategies ###
-
-The script comes with one built-in normal attack strategy: `command`. This is the backward-compatible default and uses the
-configured `attackcommand` and `razecommand` values.
-
-Additional attack strategies can be added by defining functions in `keneanung.bashing.attacksystem` and selecting them with
-`kconfig bashing attackstrat <name>`.
 
 #### Battlerage strategy `none` ####
 
@@ -383,6 +338,79 @@ Some further hints:
 - If your queueing is neither of those two possibilities, think about a way you can register attacks. If you have a way, you
    can check the WunderSys implementation for things needed to flee.
 
+### Attack strategies
+
+Use `kconfig bashing attackstrat` to list registered strategies and
+`kconfig bashing attackstrat <name>` to select one for your current class. The Lua equivalent is
+`keneanung.bashing.setAttackStrat(name)`. The built-in `command` strategy uses the configured
+`attackcommand` and `razecommand`. The built-in `none` strategy declines attacks where the strategy is consulted.
+Automatic shield breaking and battlerage have their own settings.
+
+#### Registering a strategy
+
+Register a function in `keneanung.bashing.attacksystem` from a Lua file configured to load with Bashing
+or from a handler for `keneanung.bashing.loaded`. Use a name that the config alias accepts, such as
+`cautious` or `my_strategy`. Select it after registration.
+
+```lua
+local b = keneanung.bashing
+
+b.attacksystem.cautious = function(commandName, target)
+  if not target then return false end
+
+  if commandName == "attackcommand" and b.hasOwnAffliction("paralysis") then
+    return false
+  end
+
+  return b.attacksystem.command(commandName, target)
+end
+```
+
+The callback receives `"attackcommand"` or `"razecommand"` and the selected target object. Return a
+fully formatted command string, using `target.id` wherever the command needs an explicit target ID.
+Use `b.attacksystem.command(commandName, target)` to fall back to the configured direct command,
+including its `&tar` substitution. Return `false` or `nil` to decline the action. Keep the callback
+free of side effects because Bashing can evaluate it several times while refreshing the queue.
+
+#### Direct commands and server aliases
+
+- When Bashing resolves a command directly, it can ask the strategy for either attack type. A declined
+  action sends no command.
+- Stock server queueing (`kconfig bashing system none`) stores the aliases `keneanungki` and
+  `keneanungra`. Bashing can replace their bodies while they are pending. Custom strategies resolve
+  the damage alias and may return slash-separated commands. A declined damage command installs
+  the idle alias in place of the previous attack. The shield-breaker alias always uses the configured
+  `razecommand`.
+- Custom queue adapters that use these same aliases get the same resolution. They can check
+  `b.supportsDynamicAliases` for this capability. See [Support for other systems](#support-for-other-systems)
+  for writing an adapter.
+
+#### State and helpers
+
+In the table below, `b` is `keneanung.bashing`.
+
+| Need | API or state |
+| --- | --- |
+| Identify the target | Use the callback's `target.id` and `target.name`. Outside the callback, use `b.targetList[b.attacking]`, which can be `nil` when idle. `b.getTargetObject(id)` gets or creates a tracking record for an ID, and `b.getDenizenName(id)` looks up its cached name. |
+| Read target afflictions | Use `b.hasAffliction(tostring(target.id), name)` or `b.getAfflictions(tostring(target.id))`. The target object also exposes `target.affs`, a map from affliction names to timer IDs. |
+| Read your own afflictions | `b.hasOwnAffliction(name)` returns a boolean and matches names case-insensitively. `b.getOwnAfflictions()` returns an unordered list of lowercase names. Bashing maintains this state from GMCP. |
+| Report a denizen affliction | Call `b.addDenizenAffliction(id, name, own)` or `b.removeDenizenAffliction(id, name, own)` from a trigger. Use a string ID and a tracked affliction name. Pass `true` for `own` when you applied it to emit the corresponding denizen affliction event. |
+| Read or report a shield | Read `b.shield` for the selected target. Call `b.shielded(nameOrId)` for a shield gain that should invoke the queue system's shield handling, or `b.unshielded(nameOrId)` for a loss. Use `b.setShield(present, nameOrId)` for state-only updates. It returns `changed, relevant` and accepts an optional target name or ID to reject unrelated observations. |
+| Refresh an attack after custom state changes | Call `b.refreshAttackAliases()` after updating your state. Queue integrations can also refresh one alias with `b.setAlias("attackcommand")` or `b.setAlias("razecommand")`. |
+
+The tracked denizen affliction names are `weakness`, `sensitivity`, `recklessness`, `aeon`, `fear`,
+`clumsiness`, `inhibit`, `charm`, `stun`, and `amnesia`. Your own affliction list comes from GMCP
+and can include other names.
+
+Bashing refreshes aliases on target selection or clearing, shield transitions, selected-denizen
+affliction changes, and changes to your GMCP affliction set. Use the strategy callback itself to
+read the latest state. An integration can listen for `keneanung.bashing.target.changed`
+with the selected list index (`0` when cleared), `keneanung.bashing.shield.changed` with the target ID
+(or an empty string) and the new shield boolean, and the denizen affliction events described in
+[Events](#events).
+
+Run `lua5.1 tests/shield_tracking.lua` to exercise strategy and alias behavior with game sends stubbed.
+
 ### Custom battlerage strategies ###
 
 To use a custom battlerage strategy, you can add a function to the `keneanung.bashing.battlerage` table under any name you
@@ -494,22 +522,6 @@ Tool creators
 - Github user @chjj for the [marked Project](https://github.com/chjj/marked) (used in GithubDocSync)
 
 
-Shield state and attack strategies
----------------------------------
-
-The core tracks shielding on the selected target. Shield formation, rebound, and
-shield-fading text update it through `keneanung.bashing.setShield(present, denizen)`.
-The optional denizen name or ID rejects observations for other targets. The setter
-returns `(changed, relevant)`; duplicate observations do not repeat refresh events.
-
-Every shield-state transition synchronously refreshes the attack aliases and raises
-`keneanung.bashing.shield.changed` with the target ID (or an empty string) and boolean
-state. Custom queue adapters should use this setter rather than assigning `shield`.
-Named attack strategies resolve for server aliases with any queue system; raze aliases
-continue to use the configured raze command. `supportsDynamicAliases` advertises this
-capability to adapters. Automatic razing remains controlled by its existing settings.
-
-Run `lua5.1 tests/shield_tracking.lua` to verify the core without game transmission.
 # Room content ordering
 
 Confirmed room contents are indexed by normalized item ID in `roomById`; the
