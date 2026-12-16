@@ -837,7 +837,7 @@ keneanung.bashing.systems.none = {
   flee = function(command)
     raiseEvent("keneanung.bashing.fleeing")
     keneanung.bashing.systems.none.stopAttack()
-    send("queue prepend freestand " .. command or keneanung.bashing.fleeDirection)
+    send("queue prepend freestand " .. (command or keneanung.bashing.fleeDirection))
   end,
 
   warnFlee = function(avg)
