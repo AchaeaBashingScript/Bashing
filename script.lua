@@ -95,11 +95,6 @@ keneanung.bashing.configuration.priorities = {}
 keneanung.bashing.targetList = {}
 keneanung.bashing.systems = {}
 keneanung.bashing.attacksystem = {}
-keneanung.bashing.fleeStrategies = {
-  default = function(system)
-    if system.flee then system.flee() end
-  end,
-}
 keneanung.bashing.battlerage = {}
 keneanung.bashing.room = {}
 keneanung.bashing.trackih = false
@@ -120,7 +115,6 @@ keneanung.bashing.configuration.enabled = false
 keneanung.bashing.configuration.warning = 500
 keneanung.bashing.configuration.fleeing = 300
 keneanung.bashing.configuration.autoflee = true
-keneanung.bashing.configuration.fleeStrategy = "default"
 keneanung.bashing.configuration.system = "auto"
 keneanung.bashing.configuration.filesToLoad = {}
 keneanung.bashing.configuration.targetLoyals = false
@@ -1259,13 +1253,6 @@ keneanung.bashing.migrateEmptyAreaPriorities = function()
   return true
 end
 
-keneanung.bashing.getFleeStrategy = function()
-  local bashing = keneanung.bashing
-  local name = bashing.configuration.fleeStrategy
-  if type(bashing.fleeStrategies[name]) == "function" then return name end
-  return "default"
-end
-
 keneanung.bashing.showConfig = function()
   kecho(
     string.format(
@@ -1307,12 +1294,6 @@ keneanung.bashing.showConfig = function()
     ),
     "clearCmdLine() appendCmdLine('kconfig bashing fleeat ')",
     "Set flee threshold."
-  )
-
-  kecho(
-    "Flee strategy is <red>" .. keneanung.bashing.getFleeStrategy() .. "<reset>",
-    "keneanung.bashing.setFleeStrategy()",
-    "List flee strategies."
   )
 
   kecho(
@@ -1465,14 +1446,9 @@ keneanung.bashing.unshielded = function(what)
   return keneanung.bashing.setShield(false, what)
 end
 
-local function runFleeStrategy(system, estimatedDamage)
-  local bashing = keneanung.bashing
-  bashing.fleeStrategies[bashing.getFleeStrategy()](system, estimatedDamage)
-end
-
 keneanung.bashing.flee = function()
   local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
-  runFleeStrategy(system)
+  system.flee()
   keneanung.bashing.clearTarget()
   kecho("New order. Tactical retreat.\n")
 end
@@ -2208,31 +2184,6 @@ keneanung.bashing.setAttackStrat = function(strategyName)
   kecho("Using <red>" .. strategyName .. "<reset> as attack strategy.\n" )
 end
 
-keneanung.bashing.setFleeStrategy = function(name)
-  local bashing = keneanung.bashing
-  if not name or name == "" then
-    local names = {}
-    for strategyName in pairs(bashing.fleeStrategies) do
-      names[#names + 1] = strategyName
-    end
-    table.sort(names)
-    local current = bashing.getFleeStrategy()
-    kecho("Flee strategy: " .. current .. ". Available: " .. table.concat(names, ", ") .. ".")
-    return
-  end
-
-  if type(bashing.fleeStrategies[name]) ~= "function" then
-    kecho("<orange>Flee strategy not changed as '" .. name .. "' is unknown.")
-    return false
-  end
-
-  bashing.configuration.fleeStrategy = name
-  bashing.save()
-  raiseEvent("keneanung.bashing.settings.changed")
-  kecho("Using <red>" .. name .. "<reset> as flee strategy.\n")
-  return true
-end
-
 keneanung.bashing.calcFleeValue = function(configValue)
   local isString = type(configValue) == "string"
   if isString and configValue:ends("%") then
@@ -2260,7 +2211,7 @@ keneanung.bashing.evaluateFlee = function(estimatedDmg, system)
 
   if estimatedDmg > currentHp - fleeat and keneanung.bashing.configuration.autoflee then
     if system.notifyFlee then system.notifyFlee(estimatedDmg) end
-    runFleeStrategy(system, estimatedDmg)
+    if system.flee then system.flee() end
     return true
   else
     if estimatedDmg > currentHp - warnat then
