@@ -96,8 +96,8 @@ keneanung.bashing.targetList = {}
 keneanung.bashing.systems = {}
 keneanung.bashing.attacksystem = {}
 keneanung.bashing.fleeStrategies = {
-  default = function(system)
-    if system.flee then system.flee() end
+  default = function()
+    return keneanung.bashing.fleeDirection
   end,
 }
 keneanung.bashing.battlerage = {}
@@ -652,10 +652,10 @@ keneanung.bashing.systems.svo = {
     svo.removebalanceful("do next attack")
   end,
 
-  flee = function()
+  flee = function(command)
     raiseEvent("keneanung.bashing.fleeing")
     keneanung.bashing.systems.svo.stopAttack()
-    svo.dofreefirst(keneanung.bashing.fleeDirection)
+    svo.dofreefirst(command or keneanung.bashing.fleeDirection)
   end,
 
   warnFlee = function(avg)
@@ -720,10 +720,10 @@ keneanung.bashing.systems.wundersys = {
     wsys.dorclear()
   end,
 
-  flee = function()
+  flee = function(command)
     raiseEvent("keneanung.bashing.fleeing")
     keneanung.bashing.systems.wundersys.stopAttack()
-    wsys.dofreeadd(keneanung.bashing.fleeDirection)
+    wsys.dofreeadd(command or keneanung.bashing.fleeDirection)
   end,
 
   warnFlee = function(avg)
@@ -834,10 +834,10 @@ keneanung.bashing.systems.none = {
     send("cq all")
   end,
 
-  flee = function()
+  flee = function(command)
     raiseEvent("keneanung.bashing.fleeing")
     keneanung.bashing.systems.none.stopAttack()
-    send("queue prepend freestand " .. keneanung.bashing.fleeDirection)
+    send("queue prepend freestand " .. command or keneanung.bashing.fleeDirection)
   end,
 
   warnFlee = function(avg)
@@ -1465,9 +1465,22 @@ keneanung.bashing.unshielded = function(what)
   return keneanung.bashing.setShield(false, what)
 end
 
-local function runFleeStrategy(system, estimatedDamage)
+local function runFleeStrategy(system, estimatedDamage, continuing)
   local bashing = keneanung.bashing
-  bashing.fleeStrategies[bashing.getFleeStrategy()](system, estimatedDamage)
+  local strategy = bashing.fleeStrategies[bashing.getFleeStrategy()]
+  local command, options = strategy(estimatedDamage, continuing)
+  if (command or options) and system.flee then
+    system.flee(command, options, continuing)
+  end
+  if estimatedDamage and options and options.clearTarget then
+    bashing.clearTarget()
+  end
+end
+
+keneanung.bashing.continueFlee = function()
+  local bashing = keneanung.bashing
+  local system = bashing.systems[bashing.configuration.system]
+  runFleeStrategy(system, nil, true)
 end
 
 keneanung.bashing.flee = function()
