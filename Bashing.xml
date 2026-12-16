@@ -258,6 +258,13 @@ end</script>
 					<regex>^kconfig bashing system(?: (\w+))?$</regex>
 				</Alias>
 				<Alias isActive="yes" isFolder="no">
+					<name>set flee strategy</name>
+					<script>keneanung.bashing.setFleeStrategy(matches[2])</script>
+					<command></command>
+					<packageName></packageName>
+					<regex>^kconfig bashing fleestrat(?: (\w+))?$</regex>
+				</Alias>
+				<Alias isActive="yes" isFolder="no">
 					<name>set attack strategy</name>
 					<script>local strategy = matches[2]
 if strategy == '' then strategy = nil end

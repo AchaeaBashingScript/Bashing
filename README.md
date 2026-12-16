@@ -338,6 +338,20 @@ Some further hints:
 - If your queueing is neither of those two possibilities, think about a way you can register attacks. If you have a way, you
    can check the WunderSys implementation for things needed to flee.
 
+### Flee strategies
+
+Use `kconfig bashing fleestrat` to show the active strategy and list the available
+strategies, or `kconfig bashing fleestrat <name>` to select one. The selection applies
+to both manual and automatic fleeing. The built-in `default` delegates to the active
+queueing system's existing flee handler, which uses the current flee command.
+
+Register a strategy function in `keneanung.bashing.fleeStrategies` from a configured
+Lua file or a handler for `keneanung.bashing.loaded`. It receives the active queueing
+system and, for automatic fleeing, the estimated damage. It owns the flee action and
+can delegate to `keneanung.bashing.fleeStrategies.default(system)`. The saved name
+takes effect when its strategy is registered. Bashing uses the default whenever the
+saved strategy is unavailable.
+
 ### Attack strategies
 
 Use `kconfig bashing attackstrat` to list registered strategies and
