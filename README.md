@@ -64,6 +64,10 @@ lowest priority.
 To change the position of an item in the list, click the `(vv)` and `(^^)` arrows to lower or raise the priority
 respectively. You can also click on the `(DD)` to delete that NPC as an acceptable target.
 
+For roaming encounters, use `kconfig bashing globaladd <exact denizen name>` with the full name shown by
+`ih`. Global targets apply in every area and rank ahead of area targets. An eligible denizen on both
+lists appears only once. Use `kconfig bashing prios *` to reorder or remove global targets.
+
 Setting custom attacks
 ----------------------
 
