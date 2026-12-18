@@ -252,21 +252,23 @@ recordAttackCommand = function()
 end
 keneanung.bashing.recordAttackCommand = recordAttackCommand
 
-local getTargetPrio = function(name)
-  local area = normalizeAreaName(gmcp.Room.Info.area)
-  local prios = keneanung.bashing.configuration.priorities[area]
+local globalPriorityArea = "*"
 
-        debugMessage("prios for this area", prios)
-
-  if not prios then
-    return
+local function getTargetPrio(name, area)
+  if not area then
+    area = gmcp.Room.Info.area
+  end
+  local priorities = keneanung.bashing.configuration.priorities
+  local global = priorities[globalPriorityArea] or {}
+  local globalPrio = table.index_of(global, name)
+  if globalPrio then
+    return globalPrio
   end
 
-        debugMessage("target name", name)
-
-  local prio = table.index_of(prios, name)
-        debugMessage("prio", prio)
-        return prio
+  local localPrio = table.index_of(priorities[normalizeAreaName(area)] or {}, name)
+  if localPrio then
+    return #global + localPrio
+  end
 end
 
 isAttackableRoomItem = function(item, targetName)
@@ -1048,20 +1050,46 @@ end
 setmetatable(keneanung.bashing.systems, { __index = getSystem } )
 
 keneanung.bashing.isPossibleTarget = function(targetName, area)
-  if not area then
-    area = gmcp.Room.Info.area
-  end
-  area = normalizeAreaName(area)
-
-  local prios = keneanung.bashing.configuration.priorities[area] or {}
-
-  return table.contains(prios, targetName)
+  return getTargetPrio(targetName, area) ~= nil
 end
 
-keneanung.bashing.addPossibleTarget = function(targetName)
+local function sortRoomTargets()
+  local b = keneanung.bashing
+  local selected = b.targetList[b.attacking]
+  local positions = {}
+  for i, target in ipairs(b.targetList) do positions[target] = i end
+  table.sort(b.targetList, function(left, right)
+    local lp = getTargetPrio(left.name) or math.huge
+    local rp = getTargetPrio(right.name) or math.huge
+    if lp == rp then return positions[left] < positions[right] end
+    return lp < rp
+  end)
+  if selected then
+    b.attacking = table.index_of(b.targetList, selected)
+    b.refreshAttackAliases()
+  end
+end
+
+local function refreshGlobalTargets()
+  local b = keneanung.bashing
+  if b.configuration.manualTargetting or #b.room == 0 then return end
+
+  local before = b.idOnly(b.targetList)
+  for i = #b.targetList, 1, -1 do
+    local target = b.targetList[i]
+    if not getTargetPrio(target.name) then
+      b.removeTarget(target)
+    end
+  end
+  for _, item in ipairs(b.room) do b.addTarget(item) end
+  sortRoomTargets()
+  b.emitEventsIfChanged(before, b.idOnly(b.targetList))
+end
+
+keneanung.bashing.addPossibleTarget = function(targetName, area)
 
   local prios = keneanung.bashing.configuration.priorities
-  local area = normalizeAreaName(gmcp.Room.Info.area)
+  area = area or normalizeAreaName(gmcp.Room.Info.area)
 
   if prios[area] == nil then
     prios[area] = {}
@@ -1078,6 +1106,11 @@ keneanung.bashing.addPossibleTarget = function(targetName)
     raiseEvent("keneanung.bashing.settings.changed")
     keneanung.bashing.save()
 
+    if area == globalPriorityArea then
+      refreshGlobalTargets()
+      return
+    end
+
     for _, item in ipairs(keneanung.bashing.room) do
       keneanung.bashing.addTarget(item)
     end
@@ -1086,6 +1119,10 @@ keneanung.bashing.addPossibleTarget = function(targetName)
 
     keneanung.bashing.emitEventsIfChanged(before, after)
   end
+end
+
+keneanung.bashing.addGlobalTarget = function(targetName)
+  keneanung.bashing.addPossibleTarget(targetName, globalPriorityArea)
 end
 
 keneanung.bashing.showAreas = function()
@@ -1157,6 +1194,7 @@ keneanung.bashing.shuffleDown = function(area, num)
   if num < #prios then
     prios[num], prios[num+1] = prios[num+1], prios[num]
   end
+  if area == globalPriorityArea then refreshGlobalTargets() end
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
@@ -1172,6 +1210,7 @@ keneanung.bashing.shuffleUp = function(area, num)
   if num > 1 then
     prios[num], prios[num-1] = prios[num-1], prios[num]
   end
+  if area == globalPriorityArea then refreshGlobalTargets() end
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
@@ -1186,6 +1225,7 @@ keneanung.bashing.delete = function(area, num)
 
   table.remove(prios, num)
 
+  if area == globalPriorityArea then refreshGlobalTargets() end
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
@@ -1665,23 +1705,7 @@ local roomItemCallbackWorker = function(event, payload, changedRoom)
       if not b.configuration.manualTargetting then b.addTarget(item) end
     end
   end
-  if metadataChanged then
-    local selected = b.targetList[b.attacking]
-    local selectedId = selected and tostring(selected.id)
-    local positions = {}
-    for i, target in ipairs(b.targetList) do positions[target] = i end
-    table.sort(b.targetList, function(left, right)
-      local lp, rp = getTargetPrio(left.name), getTargetPrio(right.name)
-      if lp == rp then return positions[left] < positions[right] end
-      return lp < rp
-    end)
-    if selectedId then
-      for i, target in ipairs(b.targetList) do
-        if tostring(target.id) == selectedId then b.attacking = i; break end
-      end
-      b.refreshAttackAliases()
-    end
-  end
+  if metadataChanged then sortRoomTargets() end
   local after = b.idOnly(b.targetList)
   b.emitEventsIfChanged(before, after)
   if metadataChanged and not b.difference(before, after) then

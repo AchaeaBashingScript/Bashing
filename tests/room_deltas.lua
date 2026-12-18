@@ -65,3 +65,44 @@ b.targetList={{id='13',name='a target',affs={}}}; b.attacking=0
 event('Update',{id=13,attrib='md'})
 assert(#b.targetList==0)
 print('PASS: ID upserts; partial/flag-less updates; target invalidation/reactivation; renamed priorities; selected target preservation; pending snapshots; manual mode')
+
+-- Global priorities use exact names across areas and share the ordinary room filters.
+function table.contains(t, value) return table.index_of(t, value) ~= nil end
+function table.is_empty(t) return next(t) == nil end
+function table.size(t)
+  local count = 0
+  for _ in pairs(t) do count = count + 1 end
+  return count
+end
+function cechoLink() end
+function resetFormat() end
+local saves = 0
+b.save = function() saves = saves + 1 end
+
+b.configuration.manualTargetting = false
+local roaming = {id='20', name='a roaming denizen', attrib='m'}
+local localMob = {id='21', name='a target', attrib='m'}
+snapshot({localMob, roaming}); commit()
+assert(#b.targetList == 1 and b.targetList[1].id == localMob.id)
+b.addGlobalTarget(roaming.name)
+b.addGlobalTarget(roaming.name)
+assert(saves == 1 and #b.targetList == 2 and b.targetList[1].id == roaming.id)
+assert(b.isPossibleTarget(roaming.name, 'unknown area'))
+assert(not b.isPossibleTarget('roaming denizen', 'unknown area'))
+
+b.configuration.priorities.a[4] = roaming.name
+snapshot({localMob, roaming}); commit()
+assert(#b.targetList == 2 and b.targetList[1].id == roaming.id)
+b.delete('*', 1)
+assert(#b.targetList == 2 and b.targetList[1].id == localMob.id)
+b.addGlobalTarget(roaming.name)
+gmcp.Room.Info = {num=2, area='unknown area', exits={}, ohmap=true}
+snapshot({localMob, roaming}); commit()
+assert(#b.targetList == 1 and b.targetList[1].id == roaming.id)
+event('Update', {id=roaming.id, attrib='md'})
+assert(#b.targetList == 0)
+event('Update', {id=roaming.id, attrib='m'})
+assert(#b.targetList == 1)
+b.delete('*', 1)
+assert(#b.targetList == 0 and not b.isPossibleTarget(roaming.name))
+print('PASS: saved global priorities, exact names, local overlap, unknown areas, room deltas, and removal')
