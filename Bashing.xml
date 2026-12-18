@@ -188,6 +188,13 @@ end</script>
 					<regex>^kconfig bashing toggle$</regex>
 				</Alias>
 				<Alias isActive="yes" isFolder="no">
+					<name>add global target</name>
+					<script>keneanung.bashing.addGlobalTarget(matches[2])</script>
+					<command></command>
+					<packageName></packageName>
+					<regex>^kconfig bashing globaladd (.+)$</regex>
+				</Alias>
+				<Alias isActive="yes" isFolder="no">
 					<name>show areas</name>
 					<script>keneanung.bashing.showAreas()</script>
 					<command></command>
