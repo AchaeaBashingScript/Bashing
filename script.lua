@@ -2095,6 +2095,7 @@ keneanung.bashing.setTarget = function()
     end
   end
   if keneanung.bashing.attacking == 0 or keneanung.bashing.targetList[keneanung.bashing.attacking].id ~= gmcp.IRE.Target.Info.id then
+    -- Modulo wraps the target index from the last entry back to 1.
     keneanung.bashing.attacking = keneanung.bashing.attacking % #keneanung.bashing.targetList + 1
   end
   local selected = keneanung.bashing.targetList[keneanung.bashing.attacking]
