@@ -487,35 +487,23 @@ rageObject = {
 The script also provides the `keneanung.bashing.rageAvailable` function which receives a name or number of a battlerage
 ability and returns a boolean if that ability is available (enough battlerage and off cooldown).
 
-As an external script,  the `simple` strategy would look similar to this:
+With an active target, call `keneanung.bashing.rageRaze()` to try the configured
+Battlerage shieldbreaker. It returns true when it sends the command and updates
+shield tracking. After checking availability, pass a command template containing
+`%s` to `keneanung.bashing.sendRageAttack`. It inserts the active target ID and
+marks the attack as used for one second.
+
+For example, this strategy follows the built-in `simple` priority order.
 
 ~~~~~~~{lua}
-keneanung.bashing.battlerage.simple = function(rage, battlerageSkills)
-  if keneanung.bashing.attacking == 0 then return end
-
-  local razed = false
-  if keneanung.bashing.shield then
-    if keneanung.bashing.configuration[class].autorageraze and keneanung.bashing.rageAvailable(3) then
-      send(battlerageSkills[3].command:format(keneanung.bashing.targetList[keneanung.bashing.attacking].id), false)
-      keneanung.bashing.shield = false
-      local system = keneanung.bashing.systems[keneanung.bashing.configuration.system]
-      if system.brokeShield then
-        system.brokeShield()
-      end
-      razed = true
-    end
-  end
-
-  if not razed then
-    if keneanung.bashing.rageAvailable(4) then
-      send(battlerageSkills[4].command:format(keneanung.bashing.targetList[keneanung.bashing.attacking].id), false)
-    elseif keneanung.bashing.rageAvailable(1) and
-            ((not battlerageSkills[4].skillKnown) or
-              rage >= (battlerageSkills[1].rage + battlerageSkills[4].rage)
-	     )
-    then
-      send(battlerageSkills[1].command:format(keneanung.bashing.targetList[keneanung.bashing.attacking].id), false)
-    end
+local b = keneanung.bashing
+b.battlerage.customSimple = function(rage, skills)
+  if b.attacking == 0 or b.rageRaze() then return end
+  if b.rageAvailable(4) then
+    b.sendRageAttack(skills[4].command)
+  elseif b.rageAvailable(1) and
+      (not skills[4].skillKnown or rage >= skills[1].rage + skills[4].rage) then
+    b.sendRageAttack(skills[1].command)
   end
 end
 ~~~~~~~
@@ -575,10 +563,9 @@ losing the selected target's ID. Manual mode removes invalid targets but does
 not automatically add new ones. Pending snapshots receive the same deltas.
 Regression: `lua5.1 tests/room_deltas.lua`.
 
-Full `Char.Items.List` room snapshots are deferred until `Room.Info`, restoring
-the original contents-before-location behavior. Room snapshots are copied
+During movement, `Room.Info` applies the pending `Char.Items.List` snapshot. Room snapshots are copied
 separately from inventory packets. Add/Remove updates remain immediate and are
 also accumulated in a pending snapshot. A changed location without fresh room
 contents clears the room targets instead of replaying an older list. Standalone
-room refresh lists remain pending until the next location update; no timer is
-used to guess their room. Regression: `lua5.1 tests/room_sync.lua`.
+room refreshes apply at the next prompt if the room is known and no
+location update has consumed the snapshot. Regression: `lua5.1 tests/room_sync.lua`.

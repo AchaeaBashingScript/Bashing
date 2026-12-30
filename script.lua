@@ -33,7 +33,7 @@ local afflictions = {
   },
   charm = {
     colour = "magenta",
-    timer = 5
+    timer = 7
   },
   stun = {
     colour = "black:yellow",
@@ -936,6 +936,9 @@ local function rageRazeFunction()
   end
 end
 
+keneanung.bashing.sendRageAttack = sendRageAttack
+keneanung.bashing.rageRaze = rageRazeFunction
+
 keneanung.bashing.battlerage.none = function(rage)
 end
 
@@ -1610,7 +1613,7 @@ keneanung.bashing.nextAttack = function()
 
 end
 
--- Full lists have no room ID. Commit a private room-only snapshot at Room.Info.
+-- Full lists have no room ID. Keep a private snapshot until Room.Info or the prompt.
 local pendingRoomItems
 local function copyItem(item)
   local copy = {}
@@ -1721,17 +1724,29 @@ local function commitRoomItems(changedRoom)
   end
 end
 
-keneanung.bashing.roomItemCallback = function(event)
-  if event ~= 'gmcp.Char.Items.List' and event ~= 'gmcp.Char.Items.Add'
-    and event ~= 'gmcp.Char.Items.Remove' and event ~= 'gmcp.Char.Items.Update' then return end
-  local payload = gmcp.Char.Items[event:match('%w+$')]
-  if not payload or payload.location ~= 'room' then return end
-  if event == 'gmcp.Char.Items.List' then
-    pendingRoomItems = copyRoomItems(payload)
-    return
+do
+  local prompt
+  keneanung.bashing.roomItemCallback = function(event)
+    if event ~= 'gmcp.Char.Items.List' and event ~= 'gmcp.Char.Items.Add'
+      and event ~= 'gmcp.Char.Items.Remove' and event ~= 'gmcp.Char.Items.Update' then return end
+    local payload = gmcp.Char.Items[event:match('%w+$')]
+    if not payload or payload.location ~= 'room' then return end
+    if event == 'gmcp.Char.Items.List' then
+      pendingRoomItems = copyRoomItems(payload)
+      -- Room.Info consumes movement lists first. A stationary refresh may
+      -- have no Room.Info, so apply the latest remaining list at the prompt.
+      if not prompt then
+        prompt = tempPromptTrigger(function()
+          killTrigger(prompt)
+          prompt = nil
+          if gmcp.Room and gmcp.Room.Info and gmcp.Room.Info.num then commitRoomItems(false) end
+        end)
+      end
+      return
+    end
+    updatePendingRoomItems(event, payload)
+    roomItemCallbackWorker(event, payload)
   end
-  updatePendingRoomItems(event, payload)
-  roomItemCallbackWorker(event, payload)
 end
 
 keneanung.bashing.sysDataSendRequestCallback = function(_, data)

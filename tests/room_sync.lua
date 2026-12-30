@@ -1,9 +1,16 @@
--- Full core, all transport mocked. No timers are used to resolve room identity.
+-- Full core, all transport mocked.
 local events = {}
+local promptCallback
 function send() error('Unexpected game command') end
 function sendGMCP() error('Unexpected GMCP request') end
 function tempRegexTrigger() return 1 end
 function tempTimer() return 1 end
+function tempPromptTrigger(callback)
+ assert(not promptCallback)
+ promptCallback=callback
+ return 1
+end
+function killTrigger() promptCallback=nil end
 function raiseEvent(...) events[#events+1]={...} end
 function echo() end
 function cecho() end
@@ -45,7 +52,11 @@ assert(store[1].targetList==oldList and store[1].targetList[1].id=='1')
 list({c}); room(3,'c')
 list({a}); room(1,'a')
 assert(b.targetList[1].id=='1', 'Consecutive movement pairs need no timer')
--- A standalone refresh never changes targets until a location boundary.
+-- A prompt after movement must not replay the consumed snapshot.
+n=#events
+promptCallback()
+assert(not promptCallback and #events==n and b.targetList[1].id=='1')
+-- A stationary list can still be consumed by same-room Info before the prompt.
 oldList=b.targetList;n=#events
 list({}); assert(b.targetList==oldList and #events==n)
 room(1,'a'); assert(#b.targetList==0)
@@ -59,4 +70,15 @@ list({a})
 gmcp.Char.Items.Remove={location='room',item={id='1'}}
 b.roomItemCallback('gmcp.Char.Items.Remove')
 room(1,'a');assert(#b.room==0)
+-- The room stays the same when a passive kill removes one of two namesakes.
+local namesake={id='4',name=a.name,attrib='m'}
+list({a,namesake});room(1,'a')
+assert(#b.targetList==2)
+promptCallback()
+list({a,namesake})
+list({namesake});promptCallback()
+assert(#b.targetList==1 and b.targetList[1].id=='4' and not b.roomById['1'])
+assert(not promptCallback)
+list({});promptCallback()
+assert(not promptCallback and #b.targetList==0)
 print('PASS: deferred lists; old-room cache; area priorities; inventory interleaving; rapid movement; standalone refresh; missing list; deltas')
