@@ -155,14 +155,32 @@ visit(30, 'a', {localMob, roaming})
 assert(b.targetList[1].id == roaming.id, 'Revisiting a room applies current global priority')
 
 local second = {id='22', name='another roaming denizen', attrib='m'}
+local third = {id='23', name='a third roaming denizen', attrib='m'}
 b.addGlobalTarget(second.name)
+b.addGlobalTarget(third.name)
 event('Add', second)
+event('Add', third)
 assert(b.targetList[1].id == roaming.id and b.targetList[2].id == second.id)
+
 b.attacking = 1
-b.shuffleDown('*', 1)
-assert(b.targetList[1].id == second.id and b.targetList[2].id == roaming.id)
-assert(b.attacking == 2 and b.targetList[b.attacking].id == roaming.id)
+b.shuffleDown('*', 2)
+assert(b.targetList[2].id == third.id and b.targetList[3].id == second.id)
+b.shuffleUp('*', 3)
+assert(b.targetList[2].id == second.id and b.targetList[3].id == third.id)
+
+-- Raising a waiting target above the active one changes its configured priority,
+-- but keeps it queued behind the active fight.
 b.shuffleUp('*', 2)
-assert(b.targetList[1].id == roaming.id and b.targetList[2].id == second.id)
-assert(b.attacking == 1 and b.targetList[b.attacking].id == roaming.id)
-print('PASS: area-only IH links, cached room priority refresh, and global reorder with active target')
+assert(b.configuration.priorities['*'][1] == second.name)
+assert(b.attacking == 1 and b.targetList[1].id == roaming.id)
+assert(b.targetList[2].id == second.id)
+
+gmcp.IRE = {Target = {Info = {id = roaming.id}}}
+local oldSendGMCP = sendGMCP
+local selectedCommand
+sendGMCP = function(command) selectedCommand = command end
+event('Remove', roaming.id)
+sendGMCP = oldSendGMCP
+assert(b.targetList[b.attacking].id == second.id)
+assert(selectedCommand == 'IRE.Target.Set "' .. second.id .. '"')
+print('PASS: area-only IH links, cached priorities, and global reorder and handoff during combat')

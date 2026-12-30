@@ -1054,12 +1054,17 @@ keneanung.bashing.isAreaTarget = function(targetName, area)
   return priorities ~= nil and table.contains(priorities, targetName)
 end
 
-local function sortRoomTargets()
+local function sortRoomTargets(preserveActiveOrder)
   local b = keneanung.bashing
   local selected = b.targetList[b.attacking]
   local positions = {}
   for i, target in ipairs(b.targetList) do positions[target] = i end
+  local fixedThrough = preserveActiveOrder and b.attacking or 0
   table.sort(b.targetList, function(left, right)
+    -- Keep the active target and any preceding entries in place during priority edits.
+    if positions[left] <= fixedThrough or positions[right] <= fixedThrough then
+      return positions[left] < positions[right]
+    end
     local lp = getTargetPrio(left.name) or math.huge
     local rp = getTargetPrio(right.name) or math.huge
     if lp == rp then return positions[left] < positions[right] end
@@ -1083,7 +1088,7 @@ local function refreshGlobalTargets()
     end
   end
   for _, item in ipairs(b.room) do b.addTarget(item) end
-  sortRoomTargets()
+  sortRoomTargets(true)
   b.emitEventsIfChanged(before, b.idOnly(b.targetList))
 end
 

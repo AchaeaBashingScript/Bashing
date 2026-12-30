@@ -66,7 +66,8 @@ respectively. You can also click on the `(DD)` to delete that NPC as an acceptab
 
 For roaming encounters, use `kconfig bashing globaladd <exact denizen name>` with the full name shown by
 `ih`. Global targets apply in every area and rank ahead of area targets. An eligible denizen on both
-lists appears only once. Use `kconfig bashing prios *` to reorder or remove global targets.
+lists appears only once. Use `kconfig bashing prios *` to reorder or remove global targets. During a fight, new targets
+and priority edits keep waiting targets behind the active target.
 
 Setting custom attacks
 ----------------------
