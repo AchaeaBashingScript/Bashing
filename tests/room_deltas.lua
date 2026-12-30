@@ -184,3 +184,28 @@ sendGMCP = oldSendGMCP
 assert(b.targetList[b.attacking].id == second.id)
 assert(selectedCommand == 'IRE.Target.Set "' .. second.id .. '"')
 print('PASS: area-only IH links, cached priorities, and global reorder and handoff during combat')
+
+local localSecond = {id='24', name='another area denizen', attrib='m'}
+local localThird = {id='25', name='a third area denizen', attrib='m'}
+b.attacking = 0
+b.configuration.priorities.a = {localMob.name, localSecond.name, localThird.name}
+b.configuration.priorities.b = {localMob.name, localSecond.name, localThird.name}
+visit(40, 'a', {localMob, localSecond, localThird})
+b.attacking = 1
+
+b.shuffleUp('b', 3)
+assert(b.targetList[2].id == localSecond.id, 'Editing another area leaves the current queue intact')
+b.shuffleUp('a', 3)
+assert(b.targetList[2].id == localThird.id and b.targetList[3].id == localSecond.id)
+b.shuffleUp('a', 2)
+assert(b.configuration.priorities.a[1] == localThird.name)
+assert(b.attacking == 1 and b.targetList[1].id == localMob.id)
+assert(b.targetList[2].id == localThird.id)
+
+gmcp.IRE.Target.Info.id = localMob.id
+sendGMCP = function(command) selectedCommand = command end
+event('Remove', localMob.id)
+sendGMCP = oldSendGMCP
+assert(b.targetList[b.attacking].id == localThird.id)
+assert(selectedCommand == 'IRE.Target.Set "' .. localThird.id .. '"')
+print('PASS: area reorder and handoff during combat')

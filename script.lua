@@ -1076,9 +1076,10 @@ local function sortRoomTargets(preserveActiveOrder)
   end
 end
 
-local function refreshGlobalTargets()
+local function refreshTargetsAfterPriorityEdit(area)
   local b = keneanung.bashing
   if b.configuration.manualTargetting or #b.room == 0 then return end
+  if area ~= globalPriorityArea and area ~= normalizeAreaName(gmcp.Room.Info.area) then return end
 
   local before = b.idOnly(b.targetList)
   for i = #b.targetList, 1, -1 do
@@ -1104,26 +1105,13 @@ keneanung.bashing.addPossibleTarget = function(targetName, area)
 
   if not table.contains(prios[area], targetName) then
 
-    local before = keneanung.bashing.idOnly(keneanung.bashing.targetList)
-
     table.insert(prios[area], targetName)
     kecho("Added the new possible target <red>" .. targetName .. "<reset> to the end of the priority list.")
     keneanung.bashing.configuration.priorities = prios
     raiseEvent("keneanung.bashing.settings.changed")
     keneanung.bashing.save()
 
-    if area == globalPriorityArea then
-      refreshGlobalTargets()
-      return
-    end
-
-    for _, item in ipairs(keneanung.bashing.room) do
-      keneanung.bashing.addTarget(item)
-    end
-
-    local after = keneanung.bashing.idOnly(keneanung.bashing.targetList)
-
-    keneanung.bashing.emitEventsIfChanged(before, after)
+    refreshTargetsAfterPriorityEdit(area)
   end
 end
 
@@ -1200,7 +1188,7 @@ keneanung.bashing.shuffleDown = function(area, num)
   if num < #prios then
     prios[num], prios[num+1] = prios[num+1], prios[num]
   end
-  if area == globalPriorityArea then refreshGlobalTargets() end
+  refreshTargetsAfterPriorityEdit(area)
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
@@ -1216,7 +1204,7 @@ keneanung.bashing.shuffleUp = function(area, num)
   if num > 1 then
     prios[num], prios[num-1] = prios[num-1], prios[num]
   end
-  if area == globalPriorityArea then refreshGlobalTargets() end
+  refreshTargetsAfterPriorityEdit(area)
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
@@ -1231,7 +1219,7 @@ keneanung.bashing.delete = function(area, num)
 
   table.remove(prios, num)
 
-  if area == globalPriorityArea then refreshGlobalTargets() end
+  refreshTargetsAfterPriorityEdit(area)
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
