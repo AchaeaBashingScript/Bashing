@@ -209,3 +209,26 @@ sendGMCP = oldSendGMCP
 assert(b.targetList[b.attacking].id == localThird.id)
 assert(selectedCommand == 'IRE.Target.Set "' .. localThird.id .. '"')
 print('PASS: area reorder and handoff during combat')
+
+local active = {id='26', name='active area denizen', attrib='m'}
+local promoted = {id='27', name='promoted area denizen', attrib='m'}
+local arrival = {id='28', name='arriving area denizen', attrib='m'}
+b.attacking = 0
+b.configuration.priorities.a = {arrival.name, active.name, promoted.name}
+visit(50, 'a', {active, promoted})
+b.attacking = 1
+gmcp.IRE.Target.Info.id = active.id
+
+b.addGlobalTarget(promoted.name)
+assert(b.targetList[b.attacking].id == active.id and b.targetList[2].id == promoted.id)
+event('Add', arrival)
+assert(b.targetList[b.attacking].id == active.id, 'Arrival preserves the active fight')
+assert(b.targetList[2].id == promoted.id and b.targetList[3].id == arrival.id,
+  'Arrival must be ranked against the waiting queue')
+
+sendGMCP = function(command) selectedCommand = command end
+event('Remove', active.id)
+sendGMCP = oldSendGMCP
+assert(b.targetList[b.attacking].id == promoted.id)
+assert(selectedCommand == 'IRE.Target.Set "' .. promoted.id .. '"')
+print('PASS: promoted waiting target precedes a later arrival at handoff')

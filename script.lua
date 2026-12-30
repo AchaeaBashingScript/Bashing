@@ -1821,7 +1821,9 @@ keneanung.bashing.addTarget = function(item)
       end
     end
 
-    local iStart,iEnd,iMid = 1,#targets,0
+    -- Search only the waiting queue, which is ordered independently of the active fight.
+    local iStart = math.min(keneanung.bashing.attacking, #targets) + 1
+    local iEnd, iMid = #targets, 0
     local found = false
     -- Binary Search
     while iStart <= iEnd do
@@ -1844,10 +1846,6 @@ keneanung.bashing.addTarget = function(item)
 
     if not found then
       insertAt = iStart
-    end
-
-    if insertAt <= keneanung.bashing.attacking and #keneanung.bashing.targetList >= keneanung.bashing.attacking then
-      insertAt = keneanung.bashing.attacking + 1
     end
 
     table.insert(targets, insertAt, targetObject)
