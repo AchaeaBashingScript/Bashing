@@ -99,3 +99,32 @@ assert(b.shield and target.shield and not b.usedBalanceAttack)
 assert(#sent == previousSends)
 print('PASS: full core load, non-none strategy aliases, configured raze, shield/fade events, duplicate/unrelated observations, target reset, startup safety')
 print('PASS: declined queued attacks, affliction expiry, declined direct raze')
+
+local delay, expiry
+function tempTimer(seconds, callback)
+  delay, expiry = seconds, callback
+  return 1
+end
+b.addDenizenAffliction(target.id, 'charm', false)
+assert(delay == 7 and target.affs.charm)
+assert(loadstring(expiry))()
+assert(not target.affs.charm)
+
+classConfig.autorageraze = false
+assert(not b.rageRaze() and b.shield)
+classConfig.autorageraze = true
+for i=1,20 do
+  local name, skills = debug.getupvalue(b.rageRaze, i)
+  if name == 'battlerageSkills' then skills[3] = {command='break %s'}; break end
+end
+b.rageAvailable = function(index) return index == 3 end
+local broken = 0
+b.systems.testqueue.brokeShield = function() broken = broken + 1 end
+previousSends = #sent
+assert(b.rageRaze() and sent[previousSends+1]=='break 789')
+assert(not b.shield and not target.shield and broken==1 and not b.rageRaze())
+b.sendRageAttack('strike %s')
+assert(sent[#sent]=='strike 789' and b.usedRageAttack and delay==1)
+assert(loadstring(expiry))()
+assert(not b.usedRageAttack)
+print('PASS: charm duration, Battlerage shieldbreaker and attack helpers')
