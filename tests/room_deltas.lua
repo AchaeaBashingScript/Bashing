@@ -106,3 +106,63 @@ assert(#b.targetList == 1)
 b.delete('*', 1)
 assert(#b.targetList == 0 and not b.isPossibleTarget(roaming.name))
 print('PASS: saved global priorities, exact names, local overlap, unknown areas, room deltas, and removal')
+
+-- Run the packaged IH link code with captured callbacks, without sending IH.
+local xml = assert(io.open('Bashing.xml'))
+local trigger = assert(xml:read('*a'):match('<name>Parse Entity</name>%s*<script>(.-)</script>'))
+xml:close()
+local parseEntity = assert((loadstring or load)(trigger:gsub('&lt;', '<'):gsub('&gt;', '>')))
+local function ihLink(name)
+  local label, click
+  local originalLink = cechoLink
+  cechoLink = function(text, callback) label, click = text, callback end
+  matches = {nil, name}
+  parseEntity()
+  assert(type(click) == 'function')
+  cechoLink = originalLink
+  return label, click
+end
+
+b.addGlobalTarget(roaming.name)
+for _, area in ipairs({'unconfigured IH area', 'configured IH area'}) do
+  gmcp.Room.Info = {num=2, area=area, exits={}, ohmap=true}
+  if area == 'configured IH area' then
+    b.configuration.priorities[area] = {localMob.name}
+  end
+  local label, click = ihLink(roaming.name)
+  assert(label:find('+', 1, true), 'IH can add a global target to the area')
+  click()
+  assert(b.isAreaTarget(roaming.name, area))
+  label, click = ihLink(roaming.name)
+  assert(label:find('-', 1, true), 'IH shows removal for the area entry')
+  click()
+  assert(not b.isAreaTarget(roaming.name, area) and b.isPossibleTarget(roaming.name, area))
+end
+b.delete('*', 1)
+
+local function visit(num, area, items)
+  gmcp.Room.Info = {num=num, area=area, exits={}, ohmap=true}
+  snapshot(items)
+  commit()
+end
+
+-- Promote a denizen already cached at a lower area priority while away.
+visit(30, 'a', {localMob, roaming})
+assert(b.targetList[1].id == localMob.id)
+visit(31, 'empty area', {})
+b.addGlobalTarget(roaming.name)
+visit(30, 'a', {localMob, roaming})
+assert(b.targetList[1].id == roaming.id, 'Revisiting a room applies current global priority')
+
+local second = {id='22', name='another roaming denizen', attrib='m'}
+b.addGlobalTarget(second.name)
+event('Add', second)
+assert(b.targetList[1].id == roaming.id and b.targetList[2].id == second.id)
+b.attacking = 1
+b.shuffleDown('*', 1)
+assert(b.targetList[1].id == second.id and b.targetList[2].id == roaming.id)
+assert(b.attacking == 2 and b.targetList[b.attacking].id == roaming.id)
+b.shuffleUp('*', 2)
+assert(b.targetList[1].id == roaming.id and b.targetList[2].id == second.id)
+assert(b.attacking == 1 and b.targetList[b.attacking].id == roaming.id)
+print('PASS: area-only IH links, cached room priority refresh, and global reorder with active target')

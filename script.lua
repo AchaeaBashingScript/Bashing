@@ -1049,6 +1049,11 @@ keneanung.bashing.isPossibleTarget = function(targetName, area)
   return getTargetPrio(targetName, area) ~= nil
 end
 
+keneanung.bashing.isAreaTarget = function(targetName, area)
+  local priorities = keneanung.bashing.configuration.priorities[normalizeAreaName(area)]
+  return priorities ~= nil and table.contains(priorities, targetName)
+end
+
 local function sortRoomTargets()
   local b = keneanung.bashing
   local selected = b.targetList[b.attacking]
@@ -1085,7 +1090,7 @@ end
 keneanung.bashing.addPossibleTarget = function(targetName, area)
 
   local prios = keneanung.bashing.configuration.priorities
-  area = area or normalizeAreaName(gmcp.Room.Info.area)
+  area = normalizeAreaName(area or gmcp.Room.Info.area)
 
   if prios[area] == nil then
     prios[area] = {}
@@ -1660,12 +1665,16 @@ local roomItemCallbackWorker = function(event, payload, changedRoom)
   local b = keneanung.bashing
   local before = b.idOnly(b.targetList)
   local metadataChanged = false
+  local restoredTargets = false
   local snapshot
   if event == 'gmcp.Char.Items.List' then
     snapshot = copyRoomItems(payload)
     if changedRoom and not b.configuration.manualTargetting then
       local stored = roomTargetStore[gmcp.Room.Info.num]
-      if stored then b.targetList = stored.targetList end
+      if stored then
+        b.targetList = stored.targetList
+        restoredTargets = true
+      end
     end
   else
     -- Preserve the public array API while indexing confirmed items by normalized ID.
@@ -1703,7 +1712,7 @@ local roomItemCallbackWorker = function(event, payload, changedRoom)
       if not b.configuration.manualTargetting then b.addTarget(item) end
     end
   end
-  if metadataChanged then sortRoomTargets() end
+  if metadataChanged or restoredTargets then sortRoomTargets() end
   local after = b.idOnly(b.targetList)
   b.emitEventsIfChanged(before, after)
   if metadataChanged and not b.difference(before, after) then
