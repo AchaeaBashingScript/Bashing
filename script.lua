@@ -150,7 +150,6 @@ local markBalanceAttackUsed
 local noteBalanceAttackRetry
 local getAttackCommand
 local recordAttackCommand
-local isAttackableRoomItem
 
 cancelBalanceAttackRetry = function()
   if keneanung.bashing.balanceAttackRetryTimer then
@@ -269,16 +268,8 @@ local getTargetPrio = function(name)
         return prio
 end
 
-isAttackableRoomItem = function(item, targetName)
+local function isAttackableRoomItem(item)
   if not item or not item.id or not item.name then
-    return false
-  end
-
-  if targetName and item.name ~= targetName then
-    return false
-  end
-
-  if not getTargetPrio(item.name) then
     return false
   end
 
@@ -287,6 +278,11 @@ isAttackableRoomItem = function(item, targetName)
   end
 
   return true
+end
+
+local function isFallbackCandidate(item)
+  return isAttackableRoomItem(item) and item.attrib ~= nil
+    and (keneanung.bashing.configuration.targetLoyals or not item.attrib:find("x"))
 end
 
 local kecho = function(what, command, popup)
@@ -1646,7 +1642,9 @@ local roomItemCallbackWorker = function(event, payload, changedRoom)
   for i = #b.targetList, 1, -1 do
     local target = b.targetList[i]
     local item = snapshot.byId[tostring(target.id)]
-    if not item or not isAttackableRoomItem(item) then
+    -- Only retain an explicit match for the same denizen in this room.
+    local fallback = target.fallback and not changedRoom and isFallbackCandidate(item) and target.name == item.name
+    if not fallback and not (isAttackableRoomItem(item) and getTargetPrio(item.name)) then
       b.removeTarget({id = target.id})
     elseif target.name ~= item.name then
       target.name = item.name
@@ -1655,7 +1653,7 @@ local roomItemCallbackWorker = function(event, payload, changedRoom)
   end
   b.availableTargets = {}
   for _, item in ipairs(snapshot.items) do
-    if isAttackableRoomItem(item) then
+    if isAttackableRoomItem(item) and getTargetPrio(item.name) then
       b.availableTargets[item.name] = true
       local delta = payload.item
       local deltaId = type(delta) == 'table' and delta.id or delta
@@ -1673,7 +1671,7 @@ local roomItemCallbackWorker = function(event, payload, changedRoom)
     table.sort(b.targetList, function(left, right)
       local lp, rp = getTargetPrio(left.name), getTargetPrio(right.name)
       if lp == rp then return positions[left] < positions[right] end
-      return lp < rp
+      return (lp or math.huge) < (rp or math.huge)
     end)
     if selectedId then
       for i, target in ipairs(b.targetList) do
@@ -2076,18 +2074,17 @@ keneanung.bashing.setTarget = function()
 
     debugMessage("set tar", tar)
 
-    if tar ~= nil then
+    if tar and tar ~= "" and tar:lower() ~= "none" then
 
       for _, item in ipairs(keneanung.bashing.room) do
-        if isAttackableRoomItem(item) and item.name:lower():find(tar:lower()) then
-          if keneanung.bashing.configuration.targetLoyals or not (item.attrib and item.attrib:find("x")) then
-            keneanung.bashing.targetList[#keneanung.bashing.targetList + 1]= {
-              id = tostring(item.id),
-              name = item.name,
-              affs = {}
-            }
-            targetSet = true
-          end
+        if isFallbackCandidate(item) and item.name:lower():find(tar:lower(), 1, true) then
+          keneanung.bashing.targetList[#keneanung.bashing.targetList + 1] = {
+            id = tostring(item.id),
+            name = item.name,
+            fallback = true,
+            affs = {}
+          }
+          targetSet = true
         end
       end
     end
@@ -2098,7 +2095,8 @@ keneanung.bashing.setTarget = function()
     end
   end
   if keneanung.bashing.attacking == 0 or keneanung.bashing.targetList[keneanung.bashing.attacking].id ~= gmcp.IRE.Target.Info.id then
-    keneanung.bashing.attacking = keneanung.bashing.attacking + 1
+    -- Modulo wraps the target index from the last entry back to 1.
+    keneanung.bashing.attacking = keneanung.bashing.attacking % #keneanung.bashing.targetList + 1
   end
   local selected = keneanung.bashing.targetList[keneanung.bashing.attacking]
   keneanung.bashing.setShield(selected and selected.shield or false)
