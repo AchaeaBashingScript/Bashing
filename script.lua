@@ -251,21 +251,23 @@ recordAttackCommand = function()
 end
 keneanung.bashing.recordAttackCommand = recordAttackCommand
 
-local getTargetPrio = function(name)
-  local area = normalizeAreaName(gmcp.Room.Info.area)
-  local prios = keneanung.bashing.configuration.priorities[area]
+local globalPriorityArea = "*"
 
-        debugMessage("prios for this area", prios)
-
-  if not prios then
-    return
+local function getTargetPrio(name, area)
+  if not area then
+    area = gmcp.Room.Info.area
+  end
+  local priorities = keneanung.bashing.configuration.priorities
+  local global = priorities[globalPriorityArea] or {}
+  local globalPrio = table.index_of(global, name)
+  if globalPrio then
+    return globalPrio
   end
 
-        debugMessage("target name", name)
-
-  local prio = table.index_of(prios, name)
-        debugMessage("prio", prio)
-        return prio
+  local localPrio = table.index_of(priorities[normalizeAreaName(area)] or {}, name)
+  if localPrio then
+    return #global + localPrio
+  end
 end
 
 local function isAttackableRoomItem(item)
@@ -1044,20 +1046,57 @@ end
 setmetatable(keneanung.bashing.systems, { __index = getSystem } )
 
 keneanung.bashing.isPossibleTarget = function(targetName, area)
-  if not area then
-    area = gmcp.Room.Info.area
-  end
-  area = normalizeAreaName(area)
-
-  local prios = keneanung.bashing.configuration.priorities[area] or {}
-
-  return table.contains(prios, targetName)
+  return getTargetPrio(targetName, area) ~= nil
 end
 
-keneanung.bashing.addPossibleTarget = function(targetName)
+keneanung.bashing.isAreaTarget = function(targetName, area)
+  local priorities = keneanung.bashing.configuration.priorities[normalizeAreaName(area)]
+  return priorities ~= nil and table.contains(priorities, targetName)
+end
+
+local function sortRoomTargets(preserveActiveOrder)
+  local b = keneanung.bashing
+  local selected = b.targetList[b.attacking]
+  local positions = {}
+  for i, target in ipairs(b.targetList) do positions[target] = i end
+  local fixedThrough = preserveActiveOrder and b.attacking or 0
+  table.sort(b.targetList, function(left, right)
+    -- Keep the active target and any preceding entries in place during priority edits.
+    if positions[left] <= fixedThrough or positions[right] <= fixedThrough then
+      return positions[left] < positions[right]
+    end
+    local lp = getTargetPrio(left.name) or math.huge
+    local rp = getTargetPrio(right.name) or math.huge
+    if lp == rp then return positions[left] < positions[right] end
+    return lp < rp
+  end)
+  if selected then
+    b.attacking = table.index_of(b.targetList, selected)
+    b.refreshAttackAliases()
+  end
+end
+
+local function refreshTargetsAfterPriorityEdit(area)
+  local b = keneanung.bashing
+  if b.configuration.manualTargetting or #b.room == 0 then return end
+  if area ~= globalPriorityArea and area ~= normalizeAreaName(gmcp.Room.Info.area) then return end
+
+  local before = b.idOnly(b.targetList)
+  for i = #b.targetList, 1, -1 do
+    local target = b.targetList[i]
+    if not target.fallback and not getTargetPrio(target.name) then
+      b.removeTarget(target)
+    end
+  end
+  for _, item in ipairs(b.room) do b.addTarget(item) end
+  sortRoomTargets(true)
+  b.emitEventsIfChanged(before, b.idOnly(b.targetList))
+end
+
+keneanung.bashing.addPossibleTarget = function(targetName, area)
 
   local prios = keneanung.bashing.configuration.priorities
-  local area = normalizeAreaName(gmcp.Room.Info.area)
+  area = normalizeAreaName(area or gmcp.Room.Info.area)
 
   if prios[area] == nil then
     prios[area] = {}
@@ -1066,22 +1105,18 @@ keneanung.bashing.addPossibleTarget = function(targetName)
 
   if not table.contains(prios[area], targetName) then
 
-    local before = keneanung.bashing.idOnly(keneanung.bashing.targetList)
-
     table.insert(prios[area], targetName)
     kecho("Added the new possible target <red>" .. targetName .. "<reset> to the end of the priority list.")
     keneanung.bashing.configuration.priorities = prios
     raiseEvent("keneanung.bashing.settings.changed")
     keneanung.bashing.save()
 
-    for _, item in ipairs(keneanung.bashing.room) do
-      keneanung.bashing.addTarget(item)
-    end
-
-    local after = keneanung.bashing.idOnly(keneanung.bashing.targetList)
-
-    keneanung.bashing.emitEventsIfChanged(before, after)
+    refreshTargetsAfterPriorityEdit(area)
   end
+end
+
+keneanung.bashing.addGlobalTarget = function(targetName)
+  keneanung.bashing.addPossibleTarget(targetName, globalPriorityArea)
 end
 
 keneanung.bashing.showAreas = function()
@@ -1153,6 +1188,7 @@ keneanung.bashing.shuffleDown = function(area, num)
   if num < #prios then
     prios[num], prios[num+1] = prios[num+1], prios[num]
   end
+  refreshTargetsAfterPriorityEdit(area)
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
@@ -1168,6 +1204,7 @@ keneanung.bashing.shuffleUp = function(area, num)
   if num > 1 then
     prios[num], prios[num-1] = prios[num-1], prios[num]
   end
+  refreshTargetsAfterPriorityEdit(area)
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
@@ -1182,6 +1219,7 @@ keneanung.bashing.delete = function(area, num)
 
   table.remove(prios, num)
 
+  refreshTargetsAfterPriorityEdit(area)
   keneanung.bashing.save()
 
   keneanung.bashing.managePrios(area)
@@ -1620,12 +1658,16 @@ local roomItemCallbackWorker = function(event, payload, changedRoom)
   local b = keneanung.bashing
   local before = b.idOnly(b.targetList)
   local metadataChanged = false
+  local restoredTargets = false
   local snapshot
   if event == 'gmcp.Char.Items.List' then
     snapshot = copyRoomItems(payload)
     if changedRoom and not b.configuration.manualTargetting then
       local stored = roomTargetStore[gmcp.Room.Info.num]
-      if stored then b.targetList = stored.targetList end
+      if stored then
+        b.targetList = stored.targetList
+        restoredTargets = true
+      end
     end
   else
     -- Preserve the public array API while indexing confirmed items by normalized ID.
@@ -1663,23 +1705,7 @@ local roomItemCallbackWorker = function(event, payload, changedRoom)
       if not b.configuration.manualTargetting then b.addTarget(item) end
     end
   end
-  if metadataChanged then
-    local selected = b.targetList[b.attacking]
-    local selectedId = selected and tostring(selected.id)
-    local positions = {}
-    for i, target in ipairs(b.targetList) do positions[target] = i end
-    table.sort(b.targetList, function(left, right)
-      local lp, rp = getTargetPrio(left.name), getTargetPrio(right.name)
-      if lp == rp then return positions[left] < positions[right] end
-      return (lp or math.huge) < (rp or math.huge)
-    end)
-    if selectedId then
-      for i, target in ipairs(b.targetList) do
-        if tostring(target.id) == selectedId then b.attacking = i; break end
-      end
-      b.refreshAttackAliases()
-    end
-  end
+  if metadataChanged or restoredTargets then sortRoomTargets() end
   local after = b.idOnly(b.targetList)
   b.emitEventsIfChanged(before, after)
   if metadataChanged and not b.difference(before, after) then
@@ -1795,7 +1821,9 @@ keneanung.bashing.addTarget = function(item)
       end
     end
 
-    local iStart,iEnd,iMid = 1,#targets,0
+    -- Search only the waiting queue, which is ordered independently of the active fight.
+    local iStart = math.min(keneanung.bashing.attacking, #targets) + 1
+    local iEnd, iMid = #targets, 0
     local found = false
     -- Binary Search
     while iStart <= iEnd do
@@ -1818,10 +1846,6 @@ keneanung.bashing.addTarget = function(item)
 
     if not found then
       insertAt = iStart
-    end
-
-    if insertAt <= keneanung.bashing.attacking and #keneanung.bashing.targetList >= keneanung.bashing.attacking then
-      insertAt = keneanung.bashing.attacking + 1
     end
 
     table.insert(targets, insertAt, targetObject)
